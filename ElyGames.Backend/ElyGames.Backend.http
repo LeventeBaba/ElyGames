@@ -1,0 +1,6 @@
+@ElyGames.Backend_HostAddress = https://localhost:7027
+
+GET {{ElyGames.Backend_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###

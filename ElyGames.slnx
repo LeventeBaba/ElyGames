@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="ElyGames.Backend/ElyGames.Backend.csproj" />
+  <Project Path="ElyGames.Backend.Tests/ElyGames.Backend.Tests.csproj" />
+</Solution>

@@ -1,0 +1,51 @@
+{
+  "ConnectionStrings": {
+    "ElyGames": ""
+  },
+  "Jwt": {
+    "Issuer": "ElyGames.Backend",
+    "Audience": "ElyGames",
+    "AccessTokenLifetimeMinutes": 15,
+    "Key": ""
+  },
+  "Email": {
+    "SmtpHost": "smtp.gmail.com",
+    "SmtpPort": 587,
+    "UseTls": true,
+    "SenderAddress": "",
+    "SenderName": "ElyGames",
+    "SmtpUsername": "",
+    "Token": ""
+  },
+  "EmailRetry": {
+    "KeyRingPath": ""
+  },
+  "DeviceSessions": {
+    "PublicApiBaseUrl": "https://localhost:7027",
+    "IdleDays": 7,
+    "AbsoluteDays": 30,
+    "InactiveDeviceDays": 90,
+    "DeviceLimit": 10,
+    "RefreshTokenLimit": 4096
+  },
+  "Frontend": {
+    "BaseUrl": "https://elygames.invalid",
+    "Routes": {
+      "EmailVerification": "/verify-email",
+      "PasswordReset": "/reset-password"
+    }
+  },
+  "Cors": {
+    "AllowedOrigins": []
+  },
+  "Logging": {
+    "File": {
+      "Directory": ""
+    },
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning"
+    }
+  },
+  "AllowedHosts": "*"
+}

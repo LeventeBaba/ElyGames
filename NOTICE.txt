@@ -1,0 +1,7 @@
+ElyGames
+Copyright © 2026 Levente Baba. All rights reserved.
+
+The ElyGames source code is published for portfolio review. Use,
+modification, or redistribution of the ElyGames source code requires prior
+written permission, except as permitted by applicable law or GitHub’s Terms
+of Service. Third-party components remain subject to their own licenses.

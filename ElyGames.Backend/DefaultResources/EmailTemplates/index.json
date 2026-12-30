@@ -1,0 +1,58 @@
+[
+  {
+    "type": "RegistrationConfirmation",
+    "language": "EN_US",
+    "name": "RegistrationConfirmation EN_US",
+    "subject": "Confirm your ElyGames email address",
+    "bodyFile": "RegistrationConfirmation.html"
+  },
+  {
+    "type": "RegistrationSuccess",
+    "language": "EN_US",
+    "name": "RegistrationSuccess EN_US",
+    "subject": "Your ElyGames account is ready",
+    "bodyFile": "RegistrationSuccess.html"
+  },
+  {
+    "type": "PasswordReset",
+    "language": "EN_US",
+    "name": "PasswordReset EN_US",
+    "subject": "Reset your ElyGames password",
+    "bodyFile": "PasswordReset.html"
+  },
+  {
+    "type": "RegistrationConfirmation",
+    "language": "HU",
+    "name": "RegistrationConfirmation HU",
+    "subject": "Erősítsd meg a ElyGames-fiókod e-mail-címét",
+    "bodyFile": "RegistrationConfirmation.html"
+  },
+  {
+    "type": "RegistrationSuccess",
+    "language": "HU",
+    "name": "RegistrationSuccess HU",
+    "subject": "Sikeres ElyGames-regisztráció",
+    "bodyFile": "RegistrationSuccess.html"
+  },
+  {
+    "type": "PasswordReset",
+    "language": "HU",
+    "name": "PasswordReset HU",
+    "subject": "ElyGames-jelszó visszaállítása",
+    "bodyFile": "PasswordReset.html"
+  },
+  {
+    "type": "PasswordResetSuccessful",
+    "language": "EN_US",
+    "name": "PasswordResetSuccessful EN_US",
+    "subject": "Your ElyGames password was reset",
+    "bodyFile": "PasswordResetSuccessful.html"
+  },
+  {
+    "type": "PasswordResetSuccessful",
+    "language": "HU",
+    "name": "PasswordResetSuccessful HU",
+    "subject": "Megváltozott a ElyGames-jelszavad",
+    "bodyFile": "PasswordResetSuccessful.html"
+  }
+]
