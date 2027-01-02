@@ -2,6 +2,7 @@ using ElyGames.Backend.Abstractions.Services.Core;
 using ElyGames.Backend.Internals;
 using ElyGames.Backend.Internals.EmailDelivery;
 using ElyGames.Backend.Models;
+using ElyGames.Backend.Responses.Users;
 
 namespace ElyGames.Backend.Tests.Fakes;
 
@@ -19,8 +20,8 @@ internal sealed class FakeUserService : IUserService
 
 
     public Task<User?> TryRegisterUnverifiedUserAsync(
-        string emailAddress, Language language, byte[] passwordHash, byte[] passwordSalt,
-        CancellationToken cancellationToken)
+        string emailAddress, string username, string? publicUsername, Language language, byte[] passwordHash,
+        byte[] passwordSalt, CancellationToken cancellationToken)
     {
         throw new NotSupportedException();
     }
@@ -32,7 +33,13 @@ internal sealed class FakeUserService : IUserService
     }
 
 
-    public Task<UserRole?> TryRecordSuccessfulLoginAsync(Guid userId, int credentialVersion, CancellationToken cancellationToken)
+    public Task<UserPrivateInfoResponse?> GetPrivateUserInfoAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        throw new NotSupportedException();
+    }
+
+
+    public Task<UserRole?> TryLockLoginEligibleUserAsync(Guid userId, int credentialVersion, CancellationToken cancellationToken)
     {
         UpdatedUserId = userId;
         return Task.FromResult(ConfirmedRole);

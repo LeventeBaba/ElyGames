@@ -18,17 +18,15 @@ public sealed class EmailTemplateService : IEmailTemplateService
     private readonly IEmailTemplateRepository _emailTemplateRepository;
     private readonly IEmailTemplateValidationService _emailTemplateValidationService;
     private readonly TimeProvider _clock;
-    private readonly ILogger<EmailTemplateService> _logger;
 
 
     public EmailTemplateService(IUnitOfWork uow, IEmailTemplateRepository emailTemplateRepository,
-        IEmailTemplateValidationService emailTemplateValidationService, TimeProvider clock, ILogger<EmailTemplateService> logger)
+        IEmailTemplateValidationService emailTemplateValidationService, TimeProvider clock)
     {
         _uow = uow;
         _emailTemplateRepository = emailTemplateRepository;
         _emailTemplateValidationService = emailTemplateValidationService;
         _clock = clock;
-        _logger = logger;
     }
 
 
@@ -192,16 +190,16 @@ public sealed class EmailTemplateService : IEmailTemplateService
             return new(EmailTemplateMutationStatus.NotFound);
         }
 
-        return await RunMutationAsync(async () =>
+        return await RunMutationAsync(async token =>
         {
-            await _emailTemplateRepository.AcquireActivationLockAsync(pair.Value.Type, pair.Value.Language, cancellationToken);
-            var template = await _emailTemplateRepository.FindByIdForUpdateAsync(id, cancellationToken);
+            await _emailTemplateRepository.AcquireActivationLockAsync(pair.Value.Type, pair.Value.Language, token);
+            var template = await _emailTemplateRepository.FindByIdForUpdateAsync(id, token);
             if (template is null)
             {
                 return new(EmailTemplateMutationStatus.NotFound);
             }
 
-            if (template.IsActive && !await _emailTemplateRepository.HasOtherActiveAsync(template, cancellationToken))
+            if (template.IsActive && !await _emailTemplateRepository.HasOtherActiveAsync(template, token))
             {
                 return new(EmailTemplateMutationStatus.Conflict, Detail: "This template is already the only active template.");
             }
@@ -213,7 +211,7 @@ public sealed class EmailTemplateService : IEmailTemplateService
                     Detail: $"The selected template has {string.Join(", ", problems)}. Fix it before activating it.");
             }
 
-            await _emailTemplateRepository.SetActiveAsync(template, _clock.GetUtcNow(), cancellationToken);
+            await _emailTemplateRepository.SetActiveAsync(template, _clock.GetUtcNow(), token);
             return new(EmailTemplateMutationStatus.Succeeded);
         }, cancellationToken);
     }
@@ -222,9 +220,9 @@ public sealed class EmailTemplateService : IEmailTemplateService
     public Task<EmailTemplateMutationResult> UpdateByIdAsync(Guid id, UpdateEmailTemplateRequest request,
         CancellationToken cancellationToken)
     {
-        return RunMutationAsync(async () =>
+        return RunMutationAsync(async token =>
         {
-            var template = await _emailTemplateRepository.FindByIdForUpdateAsync(id, cancellationToken);
+            var template = await _emailTemplateRepository.FindByIdForUpdateAsync(id, token);
             if (template is null)
             {
                 return new(EmailTemplateMutationStatus.NotFound);
@@ -242,7 +240,7 @@ public sealed class EmailTemplateService : IEmailTemplateService
             if (name is not null || subject is not null || body is not null)
             {
                 var modifiedAt = _clock.GetUtcNow();
-                await _emailTemplateRepository.UpdateContentAsync(id, name, subject, body, modifiedAt, cancellationToken);
+                await _emailTemplateRepository.UpdateContentAsync(id, name, subject, body, modifiedAt, token);
                 template.Name = name ?? template.Name;
                 template.Subject = subject ?? template.Subject;
                 template.Body = body ?? template.Body;
@@ -256,9 +254,9 @@ public sealed class EmailTemplateService : IEmailTemplateService
 
     public Task<EmailTemplateMutationResult> DeleteByIdAsync(Guid id, CancellationToken cancellationToken)
     {
-        return RunMutationAsync(async () =>
+        return RunMutationAsync(async token =>
         {
-            var isActive = await _emailTemplateRepository.FindActiveStateForUpdateAsync(id, cancellationToken);
+            var isActive = await _emailTemplateRepository.FindActiveStateForUpdateAsync(id, token);
             if (isActive is null)
             {
                 return new(EmailTemplateMutationStatus.NotFound);
@@ -269,7 +267,7 @@ public sealed class EmailTemplateService : IEmailTemplateService
                 return new(EmailTemplateMutationStatus.Conflict, Detail: "Only inactive email templates can be deleted.");
             }
 
-            var deleted = await _emailTemplateRepository.DeleteInactiveAsync(id, cancellationToken);
+            var deleted = await _emailTemplateRepository.DeleteInactiveAsync(id, token);
             return new(deleted ? EmailTemplateMutationStatus.Succeeded : EmailTemplateMutationStatus.NotFound);
         }, cancellationToken);
     }
@@ -286,10 +284,10 @@ public sealed class EmailTemplateService : IEmailTemplateService
             return (null, errors);
         }
 
-        var created = await RunWriteTransactionAsync(async () =>
+        var created = await _uow.ExecuteInTransactionAsync(async token =>
         {
-            await _emailTemplateRepository.AcquireActivationLockAsync(type, language, cancellationToken);
-            var isActive = !await _emailTemplateRepository.HasActiveAsync(type, language, cancellationToken);
+            await _emailTemplateRepository.AcquireActivationLockAsync(type, language, token);
+            var isActive = !await _emailTemplateRepository.HasActiveAsync(type, language, token);
             var now = _clock.GetUtcNow();
             var template = new EmailTemplate
             {
@@ -303,7 +301,7 @@ public sealed class EmailTemplateService : IEmailTemplateService
                 CreatedAt = now,
                 LastModifiedAt = now
             };
-            await _emailTemplateRepository.InsertAsync(template, cancellationToken);
+            await _emailTemplateRepository.InsertAsync(template, token);
             return ToTemplateResponse(template);
         }, cancellationToken);
 
@@ -334,11 +332,11 @@ public sealed class EmailTemplateService : IEmailTemplateService
             defaults.Add(await ReadDefaultTemplateAsync(entry, cancellationToken));
         }
 
-        return await RunWriteTransactionAsync(async () =>
+        return await _uow.ExecuteInTransactionAsync(async token =>
         {
             foreach (var template in defaults)
             {
-                await _emailTemplateRepository.AcquireActivationLockAsync(template.Type, template.Language, cancellationToken);
+                await _emailTemplateRepository.AcquireActivationLockAsync(template.Type, template.Language, token);
             }
 
             var resetCount = 0;
@@ -346,7 +344,7 @@ public sealed class EmailTemplateService : IEmailTemplateService
             var modifiedAt = _clock.GetUtcNow();
             foreach (var defaultTemplate in defaults)
             {
-                var (active, changed) = await ResetPairAsync(defaultTemplate, modifiedAt, cancellationToken);
+                var (active, changed) = await ResetPairAsync(defaultTemplate, modifiedAt, token);
                 resetCount += changed ? 1 : 0;
                 activeTemplates.Add(ToTemplateResponse(active));
             }
@@ -391,46 +389,10 @@ public sealed class EmailTemplateService : IEmailTemplateService
 
 
     private Task<EmailTemplateMutationResult> RunMutationAsync(
-        Func<Task<EmailTemplateMutationResult>> operation, CancellationToken cancellationToken)
+        Func<CancellationToken, Task<EmailTemplateMutationResult>> operation, CancellationToken cancellationToken)
     {
-        return RunWriteTransactionAsync(operation, cancellationToken, result => result.Status == EmailTemplateMutationStatus.Succeeded);
-    }
-
-
-    private async Task<TResult> RunWriteTransactionAsync<TResult>(Func<Task<TResult>> operation,
-        CancellationToken cancellationToken, Func<TResult, bool>? shouldCommit = null)
-    {
-        await _uow.BeginTransactionAsync(cancellationToken: cancellationToken);
-        try
-        {
-            var result = await operation();
-            if (shouldCommit is null || shouldCommit(result))
-            {
-                await _uow.CommitAsync(cancellationToken);
-            }
-            else
-            {
-                await _uow.RollbackAsync();
-            }
-
-            return result;
-        }
-        catch
-        {
-            if (_uow.Transaction?.Connection is not null)
-            {
-                try
-                {
-                    await _uow.RollbackAsync();
-                }
-                catch (Exception exception)
-                {
-                    _logger.LogError(exception, "Could not roll back an email template write.");
-                }
-            }
-
-            throw;
-        }
+        return _uow.ExecuteInTransactionAsync(operation, cancellationToken,
+            shouldCommit: result => result.Status == EmailTemplateMutationStatus.Succeeded);
     }
 
 

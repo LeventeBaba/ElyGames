@@ -4,6 +4,8 @@ public static class DataLengthConstants
 {
     public const int SessionIdsMaxCount = 100;
     public const int EmailAddressMaxLength = 254;
+    public const int UsernameMinLength = 3;
+    public const int UsernameMaxLength = 32;
     public const int PasswordSha512LengthBytes = 64;
     public const int VerificationCodeLengthBytes = 32;
     public const int VerificationCodeEncodedLength = 43;

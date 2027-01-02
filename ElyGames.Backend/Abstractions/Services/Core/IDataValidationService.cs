@@ -4,6 +4,8 @@ public interface IDataValidationService
 {
     bool IsValidEmailAddress(string? emailAddress);
 
+    bool IsValidUsername(string? username);
+
     bool IsValidPasswordSha512(byte[]? passwordSha512);
 
     bool IsValidLanguage(string? language);

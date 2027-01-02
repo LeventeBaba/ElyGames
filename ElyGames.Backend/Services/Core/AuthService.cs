@@ -19,7 +19,7 @@ public sealed class AuthService : IAuthService
     private readonly IEmailTemplateService _emailTemplateService;
     private readonly IEmailBuilderService _emailBuilderService;
     private readonly IEmailService _emailService;
-    private readonly ILogger<AuthService> _logger;
+    private readonly IUserSecurityActionService _securityActions;
 
 
     public AuthService(
@@ -31,7 +31,7 @@ public sealed class AuthService : IAuthService
         IEmailTemplateService emailTemplateService,
         IEmailBuilderService emailBuilderService,
         IEmailService emailService,
-        ILogger<AuthService> logger)
+        IUserSecurityActionService securityActions)
     {
         _uow = uow;
         _userService = userService;
@@ -41,7 +41,7 @@ public sealed class AuthService : IAuthService
         _emailTemplateService = emailTemplateService;
         _emailBuilderService = emailBuilderService;
         _emailService = emailService;
-        _logger = logger;
+        _securityActions = securityActions;
     }
 
 
@@ -52,19 +52,20 @@ public sealed class AuthService : IAuthService
         var language = Enum.Parse<Language>(request.Language, ignoreCase: true);
         var (hash, salt) = _passwordHasherService.HashPassword(request.PasswordSHA512, cancellationToken);
 
-        return CompleteAuthenticationAsync(async () =>
+        return CompleteAuthenticationAsync(async token =>
         {
             var registeredUser = await _userService.TryRegisterUnverifiedUserAsync(
-                request.EmailAddress, language, hash, salt, cancellationToken);
+                request.EmailAddress, request.Username, request.PublicUsername, language, hash, salt, token);
             if (registeredUser is null)
             {
                 return null;
             }
 
             var email = await PrepareConfirmationEmailAsync(registeredUser.Id, registeredUser.Email,
-                registeredUser.Language, cancellationToken);
+                registeredUser.Language, token);
             var account = new SessionAccount(registeredUser.Id, registeredUser.CredentialVersion, registeredUser.Role);
-            var session = await _deviceSessionService.OpenAsync(account, proof, cancellationToken);
+            var session = await _deviceSessionService.OpenAsync(account, proof, token);
+            await _securityActions.RecordAsync(account.Id, SecurityActionType.Registration, token, deviceId: session.DeviceId);
             return (account.Id, session, email);
         }, cancellationToken);
     }
@@ -86,20 +87,21 @@ public sealed class AuthService : IAuthService
             throw new BannedAccountException();
         }
 
-        return await CompleteAuthenticationAsync(async () =>
+        return await CompleteAuthenticationAsync(async token =>
         {
-            // The login update locks the user row before any code lookup or insertion.
-            var confirmedRole = await _userService.TryRecordSuccessfulLoginAsync(user.Id, user.CredentialVersion, cancellationToken);
+            // Recheck the account under the same row lock used by verification and password reset.
+            var confirmedRole = await _userService.TryLockLoginEligibleUserAsync(user.Id, user.CredentialVersion, token);
             if (confirmedRole is not { } role)
             {
                 return null;
             }
 
             var email = role == UserRole.UnverifiedUser
-                ? await PrepareConfirmationEmailAsync(user.Id, user.Email, user.Language, cancellationToken)
+                ? await PrepareConfirmationEmailAsync(user.Id, user.Email, user.Language, token)
                 : null;
             var account = new SessionAccount(user.Id, user.CredentialVersion, role);
-            var session = await _deviceSessionService.OpenAsync(account, proof, cancellationToken);
+            var session = await _deviceSessionService.OpenAsync(account, proof, token);
+            await _securityActions.RecordAsync(account.Id, SecurityActionType.Login, token, deviceId: session.DeviceId);
             return (account.Id, session, email);
         }, cancellationToken);
     }
@@ -107,26 +109,27 @@ public sealed class AuthService : IAuthService
 
     public Task<IssuedAuthSession?> VerifyEmailAsync(Guid userId, Guid sessionId, string code, DeviceProof proof, CancellationToken cancellationToken)
     {
-        return CompleteAuthenticationAsync(async () =>
+        return CompleteAuthenticationAsync(async token =>
         {
-            var recipient = await _userService.TryLockUnverifiedUserAsync(userId, cancellationToken);
+            var recipient = await _userService.TryLockUnverifiedUserAsync(userId, token);
             if (recipient is null)
             {
                 return null;
             }
 
-            await _deviceSessionService.RequireBoundSessionAsync(userId, sessionId, proof, cancellationToken);
-            if (!await _verificationCodeService.TryConsumeEmailConfirmationCodeAsync(userId, code, cancellationToken)
-                || !await _userService.TryMarkEmailVerifiedAsync(userId, cancellationToken))
+            await _deviceSessionService.RequireBoundSessionAsync(userId, sessionId, proof, token);
+            if (!await _verificationCodeService.TryConsumeEmailConfirmationCodeAsync(userId, code, token)
+                || !await _userService.TryMarkEmailVerifiedAsync(userId, token))
             {
                 return null;
             }
 
             var template = await _emailTemplateService.GetActiveAsync(
-                EmailTemplateType.RegistrationSuccess, recipient.Language, cancellationToken);
-            await _deviceSessionService.DeleteAccountSessionsAsync(userId, cancellationToken);
+                EmailTemplateType.RegistrationSuccess, recipient.Language, token);
+            await _deviceSessionService.DeleteAccountSessionsAsync(userId, token);
             var account = new SessionAccount(userId, recipient.CredentialVersion, UserRole.VerifiedUser);
-            var session = await _deviceSessionService.OpenAsync(account, proof, cancellationToken);
+            var session = await _deviceSessionService.OpenAsync(account, proof, token);
+            await _securityActions.RecordAsync(userId, SecurityActionType.EmailVerification, token, deviceId: session.DeviceId);
             return (userId, session, _emailBuilderService.Build(template, recipient.EmailAddress));
         }, cancellationToken);
     }
@@ -135,27 +138,27 @@ public sealed class AuthService : IAuthService
     public async Task SendPasswordResetEmailAsync(string emailAddress, CancellationToken cancellationToken)
     {
         var user = await _userService.FindByEmailAsync(emailAddress, cancellationToken);
-        if (user is null || user.VerifiedAt is null || user.Role is UserRole.BannedUser or UserRole.UnverifiedUser)
+        if (user is null || user.Role is not (UserRole.VerifiedUser or UserRole.Admin or UserRole.SuperAdmin))
         {
             return;
         }
 
-        var prepared = await RunTransactionAsync<(Guid UserId, Email Email)>(async () =>
+        var prepared = await RunTransactionAsync<(Guid UserId, Email Email)>(async token =>
         {
-            var recipient = await _userService.TryLockPasswordResetUserAsync(user.Id, cancellationToken);
+            var recipient = await _userService.TryLockPasswordResetUserAsync(user.Id, token);
             if (recipient is null)
             {
                 return null;
             }
 
-            var code = await _verificationCodeService.IssuePasswordResetCodeIfMissingAsync(user.Id, cancellationToken);
+            var code = await _verificationCodeService.IssuePasswordResetCodeIfMissingAsync(user.Id, token);
             if (code is null)
             {
                 return null;
             }
 
             var template = await _emailTemplateService.GetActiveAsync(
-                EmailTemplateType.PasswordReset, recipient.Language, cancellationToken);
+                EmailTemplateType.PasswordReset, recipient.Language, token);
             return (user.Id, _emailBuilderService.Build(template, recipient.EmailAddress, code));
         }, cancellationToken);
 
@@ -175,24 +178,25 @@ public sealed class AuthService : IAuthService
         }
 
         var (hash, salt) = _passwordHasherService.HashPassword(request.NewPasswordSHA512, cancellationToken);
-        var prepared = await RunTransactionAsync<(Guid UserId, Email Email)>(async () =>
+        var prepared = await RunTransactionAsync<(Guid UserId, Email Email)>(async token =>
         {
-            var recipient = await _userService.TryLockPasswordResetUserAsync(code.UserId, cancellationToken);
+            var recipient = await _userService.TryLockPasswordResetUserAsync(code.UserId, token);
             if (recipient is null || !await _verificationCodeService.TryConsumePasswordResetCodeAsync(
-                code.Id, code.UserId, cancellationToken))
+                code.Id, code.UserId, token))
             {
                 return null;
             }
 
-            var resetAt = await _userService.UpdatePasswordAsync(code.UserId, hash, salt, cancellationToken);
+            var resetAt = await _userService.UpdatePasswordAsync(code.UserId, hash, salt, token);
             if (resetAt is null)
             {
                 return null;
             }
 
-            await _deviceSessionService.DeleteAccountSessionsAsync(code.UserId, cancellationToken);
+            await _deviceSessionService.DeleteAccountSessionsAsync(code.UserId, token);
             var template = await _emailTemplateService.GetActiveAsync(
-                EmailTemplateType.PasswordResetSuccessful, recipient.Language, cancellationToken);
+                EmailTemplateType.PasswordResetSuccessful, recipient.Language, token);
+            await _securityActions.RecordAsync(code.UserId, SecurityActionType.PasswordReset, token, occurredAtUtc: resetAt);
             return (code.UserId, _emailBuilderService.Build(template, recipient.EmailAddress, resetAt: resetAt));
         }, cancellationToken);
 
@@ -222,7 +226,7 @@ public sealed class AuthService : IAuthService
 
 
     private async Task<IssuedAuthSession?> CompleteAuthenticationAsync(
-        Func<Task<(Guid Id, IssuedAuthSession Session, Email? Email)?>> operation,
+        Func<CancellationToken, Task<(Guid Id, IssuedAuthSession Session, Email? Email)?>> operation,
         CancellationToken cancellationToken)
     {
         var authenticatedUser = await RunTransactionAsync(operation, cancellationToken);
@@ -240,42 +244,10 @@ public sealed class AuthService : IAuthService
     }
 
 
-    private async Task<T?> RunTransactionAsync<T>(Func<Task<T?>> operation, CancellationToken cancellationToken)
+    private Task<T?> RunTransactionAsync<T>(Func<CancellationToken, Task<T?>> operation, CancellationToken cancellationToken)
         where T : struct
     {
-        await _uow.BeginTransactionAsync(cancellationToken: cancellationToken);
-        T? result;
-        try
-        {
-            result = await operation();
-            if (result is not null)
-            {
-                await _uow.CommitAsync(cancellationToken);
-            }
-        }
-        catch
-        {
-            if (_uow.Transaction?.Connection is not null)
-            {
-                try
-                {
-                    await _uow.RollbackAsync();
-                }
-                catch (Exception exception)
-                {
-                    _logger.LogError(exception, "Could not roll back an authentication transaction.");
-                }
-            }
-
-            throw;
-        }
-
-        if (result is null)
-        {
-            await _uow.RollbackAsync();
-        }
-
-        return result;
+        return _uow.ExecuteInTransactionAsync(operation, cancellationToken, shouldCommit: result => result.HasValue);
     }
 
 

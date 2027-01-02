@@ -92,7 +92,8 @@ if (string.IsNullOrWhiteSpace(sqlOptions.DataSource) || string.IsNullOrWhiteSpac
 }
 
 var connectionString = sqlOptions.ConnectionString;
-builder.Services.AddScoped<IUnitOfWork>(_ => new UnitOfWork(new SqlConnection(connectionString)));
+builder.Services.AddScoped<IUnitOfWork>(services =>
+    new UnitOfWork(new SqlConnection(connectionString), services.GetRequiredService<ILogger<UnitOfWork>>()));
 builder.Services.AddScoped<IDbSchemaInstaller, DbSchemaInstaller>();
 builder.Services.AddScoped<IDbMigrator, DbMigrator>();
 
@@ -115,6 +116,7 @@ builder.Services.AddScoped<IDbMetaDataRepository, DbMetaDataRepository>();
 builder.Services.AddScoped<IEmailTemplateRepository, EmailTemplateRepository>();
 builder.Services.AddScoped<ILogRetentionSettingsRepository, LogRetentionSettingsRepository>();
 builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IUserSecurityActionRepository, UserSecurityActionRepository>();
 builder.Services.AddScoped<IVerificationCodeRepository, VerificationCodeRepository>();
 
 builder.Services.AddScoped<IAuthService, AuthService>();
@@ -133,6 +135,7 @@ builder.Services.AddScoped<ILoggingService, LoggingService>();
 builder.Services.AddSingleton<IPasswordHasherService, PasswordHasherService>();
 builder.Services.AddSingleton<IRequestValidationService, RequestValidationService>();
 builder.Services.AddScoped<IUserService, UserService>();
+builder.Services.AddScoped<IUserSecurityActionService, UserSecurityActionService>();
 builder.Services.AddScoped<IVerificationCodeService, VerificationCodeService>();
 builder.Services.AddSingleton<PasswordResetRequestQueue>();
 builder.Services.AddSingleton<EmailRetrySignal>();
@@ -143,6 +146,7 @@ builder.Services.AddHostedService<PasswordResetRequestHostedService>();
 builder.Services.AddHostedService<EmailRetryHostedService>();
 builder.Services.AddHostedService<LogMaintenanceHostedService>();
 builder.Services.AddHostedService<DeviceSessionCleanUpHostedService>();
+builder.Services.AddHostedService<UserSecurityActionCleanUpHostedService>();
 
 
 
@@ -356,12 +360,12 @@ app.UseExceptionHandler(new ExceptionHandlerOptions
     StatusCodeSelector = static exception => exception switch
     {
         BannedAccountException or DeviceProofRejectedException => StatusCodes.Status401Unauthorized,
-        DeviceLimitReachedException => StatusCodes.Status409Conflict,
+        DeviceLimitReachedException or UsernameAlreadyTakenException => StatusCodes.Status409Conflict,
         SessionStoreUnavailableException or SqlException { IsTransient: true } => StatusCodes.Status503ServiceUnavailable,
         _ => StatusCodes.Status500InternalServerError
     },
     SuppressDiagnosticsCallback = static context => context.Exception
-        is BannedAccountException or DeviceProofRejectedException or DeviceLimitReachedException
+        is BannedAccountException or DeviceProofRejectedException or DeviceLimitReachedException or UsernameAlreadyTakenException
 });
 
 if (!app.Environment.IsDevelopment())

@@ -49,6 +49,7 @@ public sealed class RequestValidationServiceTests
         Assert.AreEqual(expected, _validationService.Validate(new RegistrationRequest
         {
             EmailAddress = "person@example.com",
+            Username = "Player42",
             PasswordSHA512 = new byte[length],
             Language = "HU"
         }));
@@ -66,9 +67,67 @@ public sealed class RequestValidationServiceTests
         Assert.AreEqual(expected, _validationService.Validate(new RegistrationRequest
         {
             EmailAddress = "person@example.com",
+            Username = "Player42",
             PasswordSHA512 = new byte[64],
             Language = language
         }));
+    }
+
+
+    [TestMethod]
+    [DataRow(null, null, false)]
+    [DataRow("", null, false)]
+    [DataRow("ab", null, false)]
+    [DataRow("A12", null, true)]
+    [DataRow("Player42", "River7", true)]
+    [DataRow("Player42", "", false)]
+    [DataRow("Player42", "x", false)]
+    [DataRow("Player42", "River?", false)]
+    [DataRow("Player@42", null, false)]
+    [DataRow("Player_42", null, false)]
+    [DataRow("Player 42", null, false)]
+    [DataRow("Player42 ", null, false)]
+    [DataRow(" Player42", null, false)]
+    [DataRow("Player42", "River ", false)]
+    [DataRow("Pláyer42", null, false)]
+    public void RegistrationValidatesRequiredAndOptionalUsernames(string? username, string? publicUsername, bool expected)
+    {
+        Assert.AreEqual(expected, _validationService.Validate(new RegistrationRequest
+        {
+            EmailAddress = "person@example.com",
+            Username = username!,
+            PublicUsername = publicUsername,
+            PasswordSHA512 = new byte[64],
+            Language = "HU"
+        }));
+    }
+
+
+    [TestMethod]
+    [DataRow(32, true)]
+    [DataRow(33, false)]
+    public void RegistrationEnforcesTheMaximumLengthForBothUsernames(int length, bool expected)
+    {
+        var name = new string('a', length);
+        RegistrationRequest request = new()
+        {
+            EmailAddress = "person@example.com",
+            Username = name,
+            PublicUsername = "Public42",
+            PasswordSHA512 = new byte[64],
+            Language = "HU"
+        };
+        Assert.AreEqual(expected, _validationService.Validate(request));
+
+        request = new RegistrationRequest
+        {
+            EmailAddress = request.EmailAddress,
+            Username = "Player42",
+            PublicUsername = name,
+            PasswordSHA512 = request.PasswordSHA512,
+            Language = request.Language
+        };
+        Assert.AreEqual(expected, _validationService.Validate(request));
     }
 
 

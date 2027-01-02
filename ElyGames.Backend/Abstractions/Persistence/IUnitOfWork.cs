@@ -1,4 +1,3 @@
-using System.Data;
 using System.Data.Common;
 
 namespace ElyGames.Backend.Abstractions.Persistence;
@@ -20,11 +19,18 @@ public interface IUnitOfWork : IAsyncDisposable
     /// </summary>
     Task<DbConnection> GetOpenConnectionAsync(CancellationToken cancellationToken = default);
 
-    Task BeginTransactionAsync(
-        IsolationLevel isolationLevel = IsolationLevel.ReadCommitted,
-        CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Runs an operation in a transaction and commits when the operation completes normally.
+    /// </summary>
+    Task ExecuteInTransactionAsync(
+        Func<CancellationToken, Task> operation,
+        CancellationToken cancellationToken);
 
-    Task CommitAsync(CancellationToken cancellationToken = default);
-
-    Task RollbackAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Runs an operation in a transaction. If shouldCommit returns false, rolls back and returns the result.
+    /// </summary>
+    Task<TResult> ExecuteInTransactionAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> operation,
+        CancellationToken cancellationToken,
+        Func<TResult, bool>? shouldCommit = null);
 }

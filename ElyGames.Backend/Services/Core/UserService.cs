@@ -1,8 +1,10 @@
 using ElyGames.Backend.Abstractions.Repositories;
 using ElyGames.Backend.Abstractions.Services.Core;
+using ElyGames.Backend.Exceptions;
 using ElyGames.Backend.Internals;
 using ElyGames.Backend.Internals.EmailDelivery;
 using ElyGames.Backend.Models;
+using ElyGames.Backend.Responses.Users;
 
 namespace ElyGames.Backend.Services.Core;
 
@@ -19,24 +21,29 @@ public sealed class UserService : IUserService
 
 
 
-    public async Task<User?> TryRegisterUnverifiedUserAsync(string emailAddress, Language language, byte[] passwordHash,
-        byte[] passwordSalt, CancellationToken cancellationToken)
+    public async Task<User?> TryRegisterUnverifiedUserAsync(string emailAddress, string username, string? publicUsername,
+        Language language, byte[] passwordHash, byte[] passwordSalt, CancellationToken cancellationToken)
     {
-        var now = DateTimeOffset.UtcNow;
         var user = new User
         {
             Id = Guid.NewGuid(),
             Email = NormalizeEmailAddress(emailAddress),
+            Username = username,
+            PublicUsername = publicUsername,
             PasswordHash = passwordHash,
             PasswordSalt = passwordSalt,
             Role = UserRole.UnverifiedUser,
-            RegisteredAt = now,
-            LastSuccessfulLoginAt = null,
-            VerifiedAt = null,
             Language = language
         };
 
-        return await _userRepository.TryInsertAsync(user, cancellationToken) ? user : null;
+        var status = await _userRepository.TryInsertAsync(user, cancellationToken);
+        return status switch
+        {
+            UserInsertStatus.Inserted => user,
+            UserInsertStatus.DuplicateEmail => null,
+            UserInsertStatus.DuplicateUsername => throw new UsernameAlreadyTakenException(),
+            _ => throw new InvalidOperationException("Unexpected user insertion status.")
+        };
     }
 
 
@@ -46,9 +53,17 @@ public sealed class UserService : IUserService
     }
 
 
-    public Task<UserRole?> TryRecordSuccessfulLoginAsync(Guid userId, int credentialVersion, CancellationToken cancellationToken)
+    public async Task<UserPrivateInfoResponse?> GetPrivateUserInfoAsync(Guid userId, CancellationToken cancellationToken)
     {
-        return _userRepository.TryUpdateLastSuccessfulLoginAsync(userId, credentialVersion, DateTimeOffset.UtcNow, cancellationToken);
+        var user = await _userRepository.FindPrivateInfoAsync(userId, cancellationToken);
+        return user is null ? null : new UserPrivateInfoResponse(
+            user.EmailAddress, user.Username, user.PublicUsername, user.Role.ToString(), user.Language.ToString());
+    }
+
+
+    public Task<UserRole?> TryLockLoginEligibleUserAsync(Guid userId, int credentialVersion, CancellationToken cancellationToken)
+    {
+        return _userRepository.TryLockLoginEligibleUserAsync(userId, credentialVersion, cancellationToken);
     }
 
 
@@ -60,7 +75,7 @@ public sealed class UserService : IUserService
 
     public Task<bool> TryMarkEmailVerifiedAsync(Guid userId, CancellationToken cancellationToken)
     {
-        return _userRepository.TryMarkEmailVerifiedAsync(userId, DateTimeOffset.UtcNow, cancellationToken);
+        return _userRepository.TryMarkEmailVerifiedAsync(userId, cancellationToken);
     }
 
 

@@ -45,6 +45,7 @@ public sealed class AuthController : ControllerBase
     [HttpPost("Register")]
     [EnableRateLimiting(DeviceSessionConstants.RateLimitPolicy)]
     [ProducesResponseType<AuthResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Register(RegistrationRequest request, CancellationToken ct)
     {
         if (!_requestValidationService.Validate(request))

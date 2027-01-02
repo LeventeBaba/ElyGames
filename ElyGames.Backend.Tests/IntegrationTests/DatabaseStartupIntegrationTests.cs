@@ -21,7 +21,7 @@ public sealed class DatabaseStartupIntegrationTests
 {
     private static readonly string[] RequiredTables =
         ["DbMetaData", "Device", "DeviceSession", "DeviceSessionRefreshToken", "DeviceProofReplay",
-            "EmailRetryQueueItem", "EmailTemplate", "LogRetentionSettings", "User", "VerificationCode"];
+            "EmailRetryQueueItem", "EmailTemplate", "LogRetentionSettings", "User", "UserSecurityAction", "VerificationCode"];
     private string _connectionString = string.Empty;
 
 
@@ -55,11 +55,19 @@ public sealed class DatabaseStartupIntegrationTests
 
         var schema = await ReadSchemaShapeAsync(connection);
         Assert.IsTrue(schema.Any(entry => entry.StartsWith("column:User:CredentialVersion:int:", StringComparison.Ordinal)));
+        Assert.IsTrue(schema.Any(entry => entry.StartsWith("column:User:Username:nvarchar:64:0:0:", StringComparison.Ordinal)));
+        Assert.IsTrue(schema.Any(entry => entry.StartsWith("column:User:PublicUsername:nvarchar:64:0:1:", StringComparison.Ordinal)));
+        Assert.IsFalse(schema.Any(entry => entry.StartsWith("column:User:LastSuccessfulLoginAt:", StringComparison.Ordinal)));
+        Assert.IsFalse(schema.Any(entry => entry.StartsWith("column:User:RegisteredAt:", StringComparison.Ordinal)));
+        Assert.IsFalse(schema.Any(entry => entry.StartsWith("column:User:VerifiedAt:", StringComparison.Ordinal)));
+        Assert.IsTrue(schema.Any(entry => entry.StartsWith("column:UserSecurityAction:Type:tinyint:", StringComparison.Ordinal)));
+        Assert.IsTrue(schema.Any(entry => entry.StartsWith("index:UserSecurityAction:IX_UserSecurityAction_User_Time:", StringComparison.Ordinal)));
+        Assert.IsTrue(schema.Any(entry => entry.StartsWith("index:User:UQ_User_Username:Username:1:1:", StringComparison.Ordinal)));
         Assert.IsTrue(schema.Any(entry => entry.StartsWith("index:EmailRetryQueueItem:IX_EmailRetryQueueItem_NextAttemptAt:", StringComparison.Ordinal)));
         CollectionAssert.AreEquivalent(
             new[] { "fk:FK_EmailRetryQueueItem_User:0:0:0", "fk:FK_VerificationCode_User:0:0:0",
                 "fk:FK_Device_User:0:0:0", "fk:FK_DeviceSession_Device:0:0:0",
-                "fk:FK_DeviceSessionRefreshToken_Session:0:0:0" },
+                "fk:FK_DeviceSessionRefreshToken_Session:0:0:0", "fk:FK_UserSecurityAction_User:0:0:0" },
             schema.Where(entry => entry.StartsWith("fk:", StringComparison.Ordinal)).ToArray());
         var checks = schema.Where(entry => entry.StartsWith("check:", StringComparison.Ordinal)).ToArray();
         CollectionAssert.AreEquivalent(

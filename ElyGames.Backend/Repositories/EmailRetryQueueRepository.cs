@@ -84,9 +84,9 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
             MaximumRetries = EmailRetryConstants.MaximumRetries,
             Capacity = EmailRetryConstants.QueueCapacity
         };
-        var (accepted, expired, exhausted, evicted) = await WithQueueLockAsync(connection =>
+        var (accepted, expired, exhausted, evicted) = await WithQueueLockAsync((connection, token) =>
             connection.QuerySingleAsync<(bool, int, int, int)>(new CommandDefinition(sql, parameters,
-                _uow.Transaction, cancellationToken: cancellationToken)), cancellationToken);
+                _uow.Transaction, cancellationToken: token)), cancellationToken);
         LogPruned(expired, exhausted, evicted);
         return accepted;
     }
@@ -120,10 +120,10 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
             LeaseExpiresAt = now.Add(EmailRetryConstants.LeaseDuration),
             MaximumRetries = EmailRetryConstants.MaximumRetries
         };
-        var (item, expired, exhausted) = await WithQueueLockAsync(async connection =>
+        var (item, expired, exhausted) = await WithQueueLockAsync(async (connection, token) =>
         {
             using var results = await connection.QueryMultipleAsync(
-                new CommandDefinition(sql, parameters, _uow.Transaction, cancellationToken: cancellationToken));
+                new CommandDefinition(sql, parameters, _uow.Transaction, cancellationToken: token));
             var (expiredCount, exhaustedCount) = await results.ReadSingleAsync<(int, int)>();
             var claimed = results.IsConsumed ? null : await results.ReadSingleOrDefaultAsync<EmailRetryQueueItem>();
             return (claimed, expiredCount, exhaustedCount);
@@ -153,8 +153,8 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
             DELETE FROM [dbo].[EmailRetryQueueItem] WHERE [Id] = @Id AND [LeaseId] = @LeaseId;
             SELECT @@ROWCOUNT;
             """;
-        var affected = await WithQueueLockAsync(connection => connection.ExecuteScalarAsync<int>(new CommandDefinition(sql,
-            new { Id = id, LeaseId = leaseId }, _uow.Transaction, cancellationToken: cancellationToken)), cancellationToken);
+        var affected = await WithQueueLockAsync((connection, token) => connection.ExecuteScalarAsync<int>(new CommandDefinition(sql,
+            new { Id = id, LeaseId = leaseId }, _uow.Transaction, cancellationToken: token)), cancellationToken);
         return affected == 1;
     }
 
@@ -168,9 +168,9 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
             WHERE [Id] = @Id AND [LeaseId] = @LeaseId;
             SELECT @@ROWCOUNT;
             """;
-        var affected = await WithQueueLockAsync(connection => connection.ExecuteScalarAsync<int>(new CommandDefinition(sql,
+        var affected = await WithQueueLockAsync((connection, token) => connection.ExecuteScalarAsync<int>(new CommandDefinition(sql,
             new { Id = id, LeaseId = leaseId, NextAttemptAt = nextAttemptAt }, _uow.Transaction,
-            cancellationToken: cancellationToken)), cancellationToken);
+            cancellationToken: token)), cancellationToken);
         return affected == 1;
     }
 
@@ -186,8 +186,8 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
     }
 
 
-    private async Task<T> WithQueueLockAsync<T>(
-        Func<DbConnection, Task<T>> operation, CancellationToken cancellationToken)
+    private Task<T> WithQueueLockAsync<T>(
+        Func<DbConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
     {
         const string lockSql = """
             DECLARE @Result int;
@@ -199,37 +199,17 @@ public sealed class EmailRetryQueueRepository : IEmailRetryQueueRepository
             SELECT @Result;
             """;
 
-        await _uow.BeginTransactionAsync(cancellationToken: cancellationToken);
-        try
+        return _uow.ExecuteInTransactionAsync(async token =>
         {
-            var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
+            var connection = await _uow.GetOpenConnectionAsync(token);
             var result = await connection.ExecuteScalarAsync<int>(new CommandDefinition(lockSql,
-                transaction: _uow.Transaction, cancellationToken: cancellationToken));
+                transaction: _uow.Transaction, cancellationToken: token));
             if (result < 0)
             {
                 throw new InvalidOperationException($"Could not lock the email retry queue (result {result}).");
             }
 
-            var value = await operation(connection);
-            await _uow.CommitAsync(cancellationToken);
-            return value;
-        }
-        catch
-        {
-            if (_uow.Transaction?.Connection is not null)
-            {
-                try
-                {
-                    await _uow.RollbackAsync();
-                }
-                catch (Exception exception)
-                {
-                    _logger.LogWarning("Could not roll back an email retry queue transaction ({ErrorType}).",
-                        exception.GetType().Name);
-                }
-            }
-
-            throw;
-        }
+            return await operation(connection, token);
+        }, cancellationToken);
     }
 }

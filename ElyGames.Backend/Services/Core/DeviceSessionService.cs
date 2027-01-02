@@ -21,18 +21,18 @@ public sealed class DeviceSessionService : IDeviceSessionService
     private readonly IJwtService _jwtService;
     private readonly DeviceSessionOptions _options;
     private readonly TimeProvider _clock;
-    private readonly ILogger<DeviceSessionService> _logger;
+    private readonly IUserSecurityActionService _securityActions;
 
 
     public DeviceSessionService(IUnitOfWork uow, IDeviceSessionRepository repository, IJwtService jwtService,
-        DeviceSessionOptions options, TimeProvider clock, ILogger<DeviceSessionService> logger)
+        DeviceSessionOptions options, TimeProvider clock, IUserSecurityActionService securityActions)
     {
         _uow = uow;
         _repository = repository;
         _jwtService = jwtService;
         _options = options;
         _clock = clock;
-        _logger = logger;
+        _securityActions = securityActions;
     }
 
 
@@ -72,9 +72,13 @@ public sealed class DeviceSessionService : IDeviceSessionService
                 return DeviceDeletionStatus.CurrentDevice;
             }
 
-            return await _repository.DeleteOwnedDeviceAsync(userId, deviceId, ct)
-                ? DeviceDeletionStatus.Deleted
-                : DeviceDeletionStatus.NotFound;
+            if (!await _repository.DeleteOwnedDeviceAsync(userId, deviceId, ct))
+            {
+                return DeviceDeletionStatus.NotFound;
+            }
+
+            await _securityActions.RecordAsync(userId, SecurityActionType.DeviceRemoval, ct, deviceId: deviceId);
+            return DeviceDeletionStatus.Deleted;
         }, ct);
     }
 
@@ -131,7 +135,7 @@ public sealed class DeviceSessionService : IDeviceSessionService
         var session = new DeviceSession(Guid.NewGuid(), device.Id, account.CredentialVersion, account.Role,
             now + _options.IdleLifetime, now + _options.AbsoluteLifetime);
         await _repository.InsertSessionAsync(session, ct);
-        return await IssueAsync(account, session.Id, session.ExpiresAtUtc, ct);
+        return await IssueAsync(account, session.Id, session.DeviceId, session.ExpiresAtUtc, ct);
     }
 
 
@@ -181,21 +185,21 @@ public sealed class DeviceSessionService : IDeviceSessionService
             await _repository.ConsumeRefreshTokenAsync(token.TokenHash, ct);
             await _repository.RenewSessionAsync(session.Id, expiry, ct);
             return await IssueAsync(new SessionAccount(session.UserId, session.CredentialVersion, session.Role),
-                session.Id, expiry, ct);
+                session.Id, session.DeviceId, expiry, ct);
         }, ct);
     }
 
 
     public Task<bool> LogoutAsync(Guid userId, Guid sessionId, string? refreshToken, CancellationToken ct)
     {
-        return InTransactionAsync(async () =>
+        return RunSessionTransactionAsync(async token =>
         {
-            if (!await _repository.LockAccountAsync(userId, ct))
+            if (!await _repository.LockAccountAsync(userId, token))
             {
                 return false;
             }
 
-            var session = await _repository.FindActiveSessionAsync(sessionId, _clock.GetUtcNow(), ct);
+            var session = await _repository.FindActiveSessionAsync(sessionId, _clock.GetUtcNow(), token);
             if (session?.UserId != userId)
             {
                 return false;
@@ -204,11 +208,11 @@ public sealed class DeviceSessionService : IDeviceSessionService
             var clearCookie = false;
             if (Digest(refreshToken) is { } digest)
             {
-                var token = await _repository.FindRefreshTokenAsync(digest, ct);
-                clearCookie = token?.DeviceSessionId == sessionId;
+                var refreshRecord = await _repository.FindRefreshTokenAsync(digest, token);
+                clearCookie = refreshRecord?.DeviceSessionId == sessionId;
             }
 
-            await _repository.DeleteSessionAsync(sessionId, ct);
+            await _repository.DeleteSessionAsync(sessionId, token);
             return clearCookie;
         }, ct);
     }
@@ -244,11 +248,11 @@ public sealed class DeviceSessionService : IDeviceSessionService
             var accounts = await _repository.FindCleanupAccountsAsync(now, cutoff, DeviceSessionConstants.CleanupBatchSize, ct);
             foreach (var userId in accounts)
             {
-                await InTransactionAsync(async () =>
+                await RunSessionTransactionAsync(async token =>
                 {
-                    if (await _repository.LockAccountAsync(userId, ct))
+                    if (await _repository.LockAccountAsync(userId, token))
                     {
-                        await _repository.CleanupAccountAsync(userId, now, cutoff, ct);
+                        await _repository.CleanupAccountAsync(userId, now, cutoff, token);
                     }
 
                     return true;
@@ -266,15 +270,15 @@ public sealed class DeviceSessionService : IDeviceSessionService
     private Task<T> WithManagementProofAsync<T>(Guid userId, Guid sessionId, DeviceProof proof,
         Func<ActiveDeviceSession, Task<T>> operation, CancellationToken ct)
     {
-        return InTransactionAsync(async () =>
+        return RunSessionTransactionAsync(async token =>
         {
-            if (!await _repository.LockAccountAsync(userId, ct))
+            if (!await _repository.LockAccountAsync(userId, token))
             {
                 throw new DeviceProofRejectedException();
             }
 
-            var caller = await FindBoundSessionAsync(userId, sessionId, proof, ct);
-            await UseProofAsync(proof, ct);
+            var caller = await FindBoundSessionAsync(userId, sessionId, proof, token);
+            await UseProofAsync(proof, token);
             return await operation(caller);
         }, ct);
     }
@@ -321,22 +325,22 @@ public sealed class DeviceSessionService : IDeviceSessionService
             return default!;
         }
 
-        return await InTransactionAsync(async () =>
+        return await RunSessionTransactionAsync(async token =>
         {
-            if (!await _repository.LockAccountAsync(observedSession.UserId, ct))
+            if (!await _repository.LockAccountAsync(observedSession.UserId, token))
             {
                 return default!;
             }
 
-            var current = await _repository.FindRefreshTokenAsync(digest, ct);
-            var session = await _repository.FindActiveSessionAsync(observedSession.Id, _clock.GetUtcNow(), ct);
+            var current = await _repository.FindRefreshTokenAsync(digest, token);
+            var session = await _repository.FindActiveSessionAsync(observedSession.Id, _clock.GetUtcNow(), token);
             if (current?.DeviceSessionId != observedSession.Id || session is null || session.UserId != observedSession.UserId
                 || !CryptographicOperations.FixedTimeEquals(session.KeyThumbprint, proof.KeyThumbprint))
             {
                 return default!;
             }
 
-            await UseProofAsync(proof, ct);
+            await UseProofAsync(proof, token);
             // A replay of the exact proof fails above; only a fresh proof can reach token-reuse handling.
             return await operation(session, current);
         }, ct);
@@ -352,14 +356,14 @@ public sealed class DeviceSessionService : IDeviceSessionService
     }
 
 
-    private async Task<IssuedAuthSession> IssueAsync(SessionAccount account, Guid sessionId, DateTimeOffset expiry,
-        CancellationToken ct)
+    private async Task<IssuedAuthSession> IssueAsync(
+        SessionAccount account, Guid sessionId, Guid deviceId, DateTimeOffset expiry, CancellationToken ct)
     {
         var secret = RandomNumberGenerator.GetBytes(DeviceSessionConstants.SecretSize);
         await _repository.InsertRefreshTokenAsync(new DeviceSessionRefreshToken(SHA256.HashData(secret), sessionId, false), ct);
         var (accessToken, accessExpires) = _jwtService.CreateAccessToken(account.Id, sessionId, account.Role,
             account.CredentialVersion, expiry);
-        return new IssuedAuthSession(new AuthResponse(accessToken, accessExpires), WebEncoders.Base64UrlEncode(secret), expiry);
+        return new IssuedAuthSession(new AuthResponse(accessToken, accessExpires), WebEncoders.Base64UrlEncode(secret), expiry, deviceId);
     }
 
 
@@ -384,36 +388,16 @@ public sealed class DeviceSessionService : IDeviceSessionService
     }
 
 
-    private async Task<T> InTransactionAsync<T>(Func<Task<T>> operation, CancellationToken ct)
+    private async Task<T> RunSessionTransactionAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
     {
         try
         {
-            await _uow.BeginTransactionAsync(cancellationToken: ct);
-            var result = await operation();
-            // The caller can deliberately return an unauthorized result after deleting a compromised session.
-            await _uow.CommitAsync(ct);
-            return result;
+            // A rejected request may still need to commit a session revocation.
+            return await _uow.ExecuteInTransactionAsync(operation, ct);
         }
-        catch (Exception exception)
+        catch (SqlException exception)
         {
-            if (_uow.Transaction?.Connection is not null)
-            {
-                try
-                {
-                    await _uow.RollbackAsync();
-                }
-                catch (Exception rollbackError)
-                {
-                    _logger.LogError(rollbackError, "Could not roll back a device-session transaction.");
-                }
-            }
-
-            if (exception is SqlException sql)
-            {
-                throw new SessionStoreUnavailableException(sql);
-            }
-
-            throw;
+            throw new SessionStoreUnavailableException(exception);
         }
     }
 }

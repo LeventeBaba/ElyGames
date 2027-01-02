@@ -12,10 +12,10 @@ internal sealed class RecordingUserRepository : IUserRepository
     public string? LookedUpEmail { get; private set; }
 
 
-    public Task<bool> TryInsertAsync(User user, CancellationToken cancellationToken)
+    public Task<UserInsertStatus> TryInsertAsync(User user, CancellationToken cancellationToken)
     {
         InsertedUser = user;
-        return Task.FromResult(true);
+        return Task.FromResult(UserInsertStatus.Inserted);
     }
 
 
@@ -26,8 +26,14 @@ internal sealed class RecordingUserRepository : IUserRepository
     }
 
 
-    public Task<UserRole?> TryUpdateLastSuccessfulLoginAsync(
-        Guid userId, int credentialVersion, DateTimeOffset loggedInAt, CancellationToken cancellationToken)
+    public Task<UserPrivateInfo?> FindPrivateInfoAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        throw new NotSupportedException();
+    }
+
+
+    public Task<UserRole?> TryLockLoginEligibleUserAsync(
+        Guid userId, int credentialVersion, CancellationToken cancellationToken)
     {
         throw new NotSupportedException();
     }
@@ -40,7 +46,7 @@ internal sealed class RecordingUserRepository : IUserRepository
 
 
     public Task<bool> TryMarkEmailVerifiedAsync(
-        Guid userId, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
+        Guid userId, CancellationToken cancellationToken)
     {
         throw new NotSupportedException();
     }

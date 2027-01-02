@@ -6,16 +6,17 @@ namespace ElyGames.Backend.Abstractions.Repositories;
 
 public interface IUserRepository
 {
-    Task<bool> TryInsertAsync(User user, CancellationToken cancellationToken);
+    Task<UserInsertStatus> TryInsertAsync(User user, CancellationToken cancellationToken);
 
     Task<User?> FindByEmailAsync(string normalizedEmail, CancellationToken cancellationToken);
 
-    Task<UserRole?> TryUpdateLastSuccessfulLoginAsync(Guid userId, int credentialVersion, DateTimeOffset loggedInAt,
-        CancellationToken cancellationToken);
+    Task<UserPrivateInfo?> FindPrivateInfoAsync(Guid userId, CancellationToken cancellationToken);
+
+    Task<UserRole?> TryLockLoginEligibleUserAsync(Guid userId, int credentialVersion, CancellationToken cancellationToken);
 
     Task<EmailRecipient?> TryLockUnverifiedUserAsync(Guid userId, CancellationToken cancellationToken);
 
-    Task<bool> TryMarkEmailVerifiedAsync(Guid userId, DateTimeOffset verifiedAt, CancellationToken cancellationToken);
+    Task<bool> TryMarkEmailVerifiedAsync(Guid userId, CancellationToken cancellationToken);
 
     Task<EmailRecipient?> TryLockPasswordResetUserAsync(Guid userId, CancellationToken cancellationToken);
 

@@ -39,99 +39,86 @@ public sealed class BackendInitService : IBackendInitService
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        bool initialized;
+        var initialized = false;
         int? migratedFromVersion = null;
         int? detectedVersion = null;
         var stage = "OpenTransaction";
 
         try
         {
-            // Beginning the transaction opens the scoped connection before any schema checks.
-            await _uow.BeginTransactionAsync(cancellationToken: cancellationToken);
-            stage = "AcquireInitializationLock";
-            await _schemaInstaller.AcquireInitializationLockAsync(cancellationToken);
-
-            stage = "ValidateSchema";
-            var tables = await _schemaInstaller.GetRequiredTablesAsync(DbConstants.CurrentSchemaVersion, cancellationToken);
-            var metadataTable = tables.Single(table => table.TableName == DbConstants.DbMetaDataTableName);
-            initialized = !metadataTable.IsTable;
-
-            if (initialized)
+            await _uow.ExecuteInTransactionAsync(async token =>
             {
-                var conflicts = tables.Where(table => table.Exists).Select(table => table.TableName).ToArray();
+                stage = "AcquireInitializationLock";
+                await _schemaInstaller.AcquireInitializationLockAsync(token);
 
-                if (conflicts.Length > 0)
+                stage = "ValidateSchema";
+                var tables = await _schemaInstaller.GetRequiredTablesAsync(DbConstants.CurrentSchemaVersion, token);
+                var metadataTable = tables.Single(table => table.TableName == DbConstants.DbMetaDataTableName);
+                initialized = !metadataTable.IsTable;
+
+                if (initialized)
                 {
-                    throw new InvalidOperationException(
-                        $"The dbo.DbMetaData table is missing, but these schema objects already exist ({string.Join(", ", conflicts)}).");
-                }
+                    var conflicts = tables.Where(table => table.Exists).Select(table => table.TableName).ToArray();
 
-                stage = "InstallSchema";
-                await _schemaInstaller.CreateTablesAsync(tables, cancellationToken);
+                    if (conflicts.Length > 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"The dbo.DbMetaData table is missing, but these schema objects already exist ({string.Join(", ", conflicts)}).");
+                    }
 
-                var now = DateTimeOffset.UtcNow;
-                await _metadataRepository.InsertAsync(new DbMetaData
-                {
-                    SchemaVersion = DbConstants.CurrentSchemaVersion,
-                    CreatedAt = now,
-                    LastUpdatedSchemaAt = now,
-                    LastUpdatedSchemaBy = "ElyGames.Backend"
-                }, cancellationToken);
-            }
-            else
-            {
-                var metadata = await _metadataRepository.GetAsync(cancellationToken)
-                    ?? throw new InvalidOperationException("The dbo.DbMetaData table exists but has no metadata row.");
-                detectedVersion = metadata.SchemaVersion;
+                    stage = "InstallSchema";
+                    await _schemaInstaller.CreateTablesAsync(tables, token);
 
-                if (metadata.SchemaVersion < DbConstants.MinimumSupportedSchemaVersion
-                    || metadata.SchemaVersion > DbConstants.CurrentSchemaVersion)
-                {
-                    throw new InvalidOperationException(
-                        $"Database schema version {metadata.SchemaVersion} is outside the supported range " +
-                        $"{DbConstants.MinimumSupportedSchemaVersion}–{DbConstants.CurrentSchemaVersion}.");
-                }
-
-                if (metadata.SchemaVersion < DbConstants.CurrentSchemaVersion)
-                {
-                    migratedFromVersion = metadata.SchemaVersion;
-                    var previousTables = await _schemaInstaller.GetRequiredTablesAsync(
-                        metadata.SchemaVersion, cancellationToken);
-                    RequireTables(previousTables);
-
-                    stage = "MigrateSchema";
-                    await _dbMigrator.MigrateAsync(metadata.SchemaVersion, cancellationToken);
-                    tables = await _schemaInstaller.GetRequiredTablesAsync(DbConstants.CurrentSchemaVersion, cancellationToken);
-                    RequireTables(tables);
-                    await _metadataRepository.UpdateSchemaVersionAsync(
-                        metadata.SchemaVersion, DbConstants.CurrentSchemaVersion, cancellationToken);
+                    var now = DateTimeOffset.UtcNow;
+                    await _metadataRepository.InsertAsync(new DbMetaData
+                    {
+                        SchemaVersion = DbConstants.CurrentSchemaVersion,
+                        CreatedAt = now,
+                        LastUpdatedSchemaAt = now,
+                        LastUpdatedSchemaBy = "ElyGames.Backend"
+                    }, token);
                 }
                 else
                 {
-                    RequireTables(tables);
-                }
-            }
+                    var metadata = await _metadataRepository.GetAsync(token)
+                        ?? throw new InvalidOperationException("The dbo.DbMetaData table exists but has no metadata row.");
+                    detectedVersion = metadata.SchemaVersion;
 
-            stage = "SeedEmailTemplates";
-            await _emailTemplateService.SeedDefaultsAsync(cancellationToken);
-            stage = "CommitInitialization";
-            await _uow.CommitAsync(cancellationToken);
+                    if (metadata.SchemaVersion < DbConstants.MinimumSupportedSchemaVersion
+                        || metadata.SchemaVersion > DbConstants.CurrentSchemaVersion)
+                    {
+                        throw new InvalidOperationException(
+                            $"Database schema version {metadata.SchemaVersion} is outside the supported range " +
+                            $"{DbConstants.MinimumSupportedSchemaVersion}–{DbConstants.CurrentSchemaVersion}.");
+                    }
+
+                    if (metadata.SchemaVersion < DbConstants.CurrentSchemaVersion)
+                    {
+                        migratedFromVersion = metadata.SchemaVersion;
+                        var previousTables = await _schemaInstaller.GetRequiredTablesAsync(
+                            metadata.SchemaVersion, token);
+                        RequireTables(previousTables);
+
+                        stage = "MigrateSchema";
+                        await _dbMigrator.MigrateAsync(metadata.SchemaVersion, token);
+                        tables = await _schemaInstaller.GetRequiredTablesAsync(DbConstants.CurrentSchemaVersion, token);
+                        RequireTables(tables);
+                        await _metadataRepository.UpdateSchemaVersionAsync(
+                            metadata.SchemaVersion, DbConstants.CurrentSchemaVersion, token);
+                    }
+                    else
+                    {
+                        RequireTables(tables);
+                    }
+                }
+
+                stage = "SeedEmailTemplates";
+                await _emailTemplateService.SeedDefaultsAsync(token);
+                stage = "CommitInitialization";
+            }, cancellationToken);
         }
         catch (Exception exception)
         {
-            if (_uow.Transaction?.Connection is not null)
-            {
-                try
-                {
-                    // An expired startup token must not cancel the rollback.
-                    await _uow.RollbackAsync();
-                }
-                catch (Exception rollbackError)
-                {
-                    _logger.LogError(rollbackError, "Could not roll back database initialization.");
-                }
-            }
-
             var sqlError = exception as SqlException ?? exception.GetBaseException() as SqlException;
             _logger.LogError(LoggingConstants.DatabaseInitializationFailureEventId,
                 "Database startup failed at {StartupStage}. Error {ErrorType}, SQL error {SqlErrorNumber}, "

@@ -16,10 +16,12 @@ public sealed class UserServiceTests
         var userService = new UserService(repository);
 
         await userService.TryRegisterUnverifiedUserAsync(
-            " Person@Example.COM ", Language.HU, [], [], CancellationToken.None);
+            " Person@Example.COM ", "Player42", "River42", Language.HU, [], [], CancellationToken.None);
         await userService.FindByEmailAsync(" PERSON@EXAMPLE.Com ", CancellationToken.None);
 
         Assert.AreEqual("person@example.com", repository.InsertedUser?.Email);
+        Assert.AreEqual("Player42", repository.InsertedUser?.Username);
+        Assert.AreEqual("River42", repository.InsertedUser?.PublicUsername);
         Assert.AreEqual("person@example.com", repository.LookedUpEmail);
     }
 }

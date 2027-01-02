@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using ElyGames.Backend.Abstractions.Persistence;
 using ElyGames.Backend.Abstractions.Repositories;
 using ElyGames.Backend.Abstractions.Services.Core;
 using ElyGames.Backend.Internals;
@@ -77,8 +78,10 @@ public sealed class AuthIntegrationTests
     public async Task RegistrationAndVerificationIssueTokensForThePersistedRole()
     {
         var emailAddress = CreateEmailAddress();
+        var username = CreateUsername();
+        const string publicUsername = "River42";
         var beforeRegistration = DateTimeOffset.UtcNow;
-        using var registration = await RegisterAsync(emailAddress, "Hu");
+        using var registration = await RegisterAsync(emailAddress, "Hu", username, publicUsername);
         var afterRegistration = DateTimeOffset.UtcNow;
         Assert.AreEqual(HttpStatusCode.OK, registration.StatusCode);
 
@@ -87,8 +90,13 @@ public sealed class AuthIntegrationTests
 
         Assert.AreEqual(Language.HU, registeredUser.Language);
         Assert.AreEqual(UserRole.UnverifiedUser, registeredUser.Role);
-        Assert.IsNull(registeredUser.VerifiedAt);
-        Assert.IsNull(registeredUser.LastSuccessfulLoginAt);
+        var registrationAction = (await SecurityActionTestData.ReadAsync(connection, registeredUser.Id)).Single();
+        Assert.AreEqual(SecurityActionType.Registration, registrationAction.Type);
+        Assert.IsNotNull(registrationAction.DeviceId);
+        Assert.IsGreaterThanOrEqualTo(beforeRegistration, registrationAction.OccurredAtUtc);
+        Assert.IsLessThanOrEqualTo(afterRegistration, registrationAction.OccurredAtUtc);
+        Assert.AreEqual(username, registeredUser.Username);
+        Assert.AreEqual(publicUsername, registeredUser.PublicUsername);
         var unverifiedToken = await AssertUsableTokenAsync(registration, registeredUser.Id, UserRole.UnverifiedUser);
 
         var code = await ReadActiveEmailCodeAsync(connection, registeredUser.Id);
@@ -111,8 +119,10 @@ public sealed class AuthIntegrationTests
 
         var verifiedUser = await ReadUserAsync(connection, emailAddress);
         Assert.AreEqual(UserRole.VerifiedUser, verifiedUser.Role);
-        Assert.IsNotNull(verifiedUser.VerifiedAt);
-        Assert.IsGreaterThanOrEqualTo(registeredUser.RegisteredAt, verifiedUser.VerifiedAt.Value);
+        var verificationAction = (await SecurityActionTestData.ReadAsync(connection, registeredUser.Id))
+            .Single(action => action.Type == SecurityActionType.EmailVerification);
+        Assert.IsGreaterThanOrEqualTo(registrationAction.OccurredAtUtc, verificationAction.OccurredAtUtc);
+        Assert.AreEqual(registrationAction.DeviceId, verificationAction.DeviceId);
         Assert.IsFalse(await CodeExistsAsync(connection, code.Id));
         var delivered = _factory.EmailSender.GetAttempts(emailAddress);
         Assert.HasCount(2, delivered);
@@ -122,17 +132,19 @@ public sealed class AuthIntegrationTests
         using var login = await LoginAsync(emailAddress, Password);
         Assert.AreEqual(HttpStatusCode.OK, login.StatusCode);
         await AssertUsableTokenAsync(login, registeredUser.Id, UserRole.VerifiedUser);
-        Assert.IsNotNull((await ReadUserAsync(connection, emailAddress)).LastSuccessfulLoginAt);
+        var loginAction = (await SecurityActionTestData.ReadAsync(connection, registeredUser.Id))
+            .Single(action => action.Type == SecurityActionType.Login);
+        Assert.AreEqual(registrationAction.DeviceId, loginAction.DeviceId);
     }
 
 
     [TestMethod]
-    public async Task ConcurrentDuplicateRegistrationCreatesOneAccount()
+    public async Task ConcurrentRegistrationsWithTheSameEmailCreateOneAccount()
     {
         var emailAddress = CreateEmailAddress();
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var firstRequest = RegisterAfterAsync(start.Task, emailAddress);
-        var secondRequest = RegisterAfterAsync(start.Task, emailAddress.ToUpperInvariant());
+        var firstRequest = RegisterAfterAsync(start.Task, emailAddress, CreateUsername());
+        var secondRequest = RegisterAfterAsync(start.Task, emailAddress.ToUpperInvariant(), CreateUsername());
 
         start.SetResult();
         var responses = await Task.WhenAll(firstRequest, secondRequest);
@@ -150,6 +162,83 @@ public sealed class AuthIntegrationTests
 
 
     [TestMethod]
+    public async Task ConcurrentRegistrationsWithCaseVariantsOfAUsernameReturnOneConflict()
+    {
+        var username = CreateUsername();
+        var upperUsername = username.ToUpperInvariant();
+        var firstEmail = CreateEmailAddress();
+        var secondEmail = CreateEmailAddress();
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRequest = RegisterAfterAsync(start.Task, firstEmail, username);
+        var secondRequest = RegisterAfterAsync(start.Task, secondEmail, upperUsername);
+
+        start.SetResult();
+        var responses = await Task.WhenAll(firstRequest, secondRequest);
+        using var first = responses[0];
+        using var second = responses[1];
+        CollectionAssert.AreEquivalent(new[] { HttpStatusCode.OK, HttpStatusCode.Conflict },
+            new[] { first.StatusCode, second.StatusCode });
+
+        await using var connection = new SqlConnection(_connectionString);
+        var firstWon = first.StatusCode == HttpStatusCode.OK;
+        var winnerEmail = firstWon ? firstEmail : secondEmail;
+        var loserEmail = firstWon ? secondEmail : firstEmail;
+        var winner = await ReadUserAsync(connection, winnerEmail);
+        Assert.AreEqual(firstWon ? username : upperUsername, winner.Username);
+        Assert.AreEqual(0, await CountUsersAsync(connection, loserEmail));
+        Assert.IsEmpty(_factory!.EmailSender.GetAttempts(loserEmail));
+
+        using var bothConflicts = await RegisterAsync(winnerEmail, "HU", username);
+        Assert.AreEqual(HttpStatusCode.Conflict, bothConflicts.StatusCode);
+    }
+
+
+    [TestMethod]
+    public async Task RegistrationsCanShareAPublicUsername()
+    {
+        var publicUsername = CreateUsername();
+        var firstEmail = CreateEmailAddress();
+        var secondEmail = CreateEmailAddress();
+        using var first = await RegisterAsync(firstEmail, "HU", publicUsername: publicUsername);
+        using var second = await RegisterAsync(secondEmail, "HU", publicUsername: publicUsername);
+        Assert.AreEqual(HttpStatusCode.OK, first.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
+
+        await using var connection = new SqlConnection(_connectionString);
+        Assert.AreEqual(publicUsername, (await ReadUserAsync(connection, firstEmail)).PublicUsername);
+        Assert.AreEqual(publicUsername, (await ReadUserAsync(connection, secondEmail)).PublicUsername);
+    }
+
+
+    [TestMethod]
+    public async Task RegistrationRequiresUsernameAndAllowsPublicUsernameToBeOmitted()
+    {
+        var emailAddress = CreateEmailAddress();
+        using var missingUsername = await _client.PostAsJsonAsync($"{AuthRoute}/Register", new
+        {
+            emailAddress,
+            passwordSHA512 = Password,
+            language = "HU"
+        });
+        Assert.AreEqual(HttpStatusCode.BadRequest, missingUsername.StatusCode);
+
+        var username = CreateUsername();
+        using var registration = await _client.PostAsJsonAsync($"{AuthRoute}/Register", new
+        {
+            emailAddress,
+            username,
+            passwordSHA512 = Password,
+            language = "HU"
+        });
+        Assert.AreEqual(HttpStatusCode.OK, registration.StatusCode);
+        await using var connection = new SqlConnection(_connectionString);
+        var user = await ReadUserAsync(connection, emailAddress);
+        Assert.AreEqual(username, user.Username);
+        Assert.IsNull(user.PublicUsername);
+    }
+
+
+    [TestMethod]
     [DataRow("%%%invalid-base64%%%", "HU")]
     [DataRow(null, "unsupported")]
     public async Task InvalidRegistrationReturnsBadRequestWithoutCreatingAUser(string? passwordBase64, string language)
@@ -158,6 +247,7 @@ public sealed class AuthIntegrationTests
         using var response = await _client.PostAsJsonAsync($"{AuthRoute}/Register", new
         {
             emailAddress,
+            username = CreateUsername(),
             passwordSHA512 = passwordBase64 ?? Convert.ToBase64String(Password),
             language
         });
@@ -173,7 +263,7 @@ public sealed class AuthIntegrationTests
     {
         await using var connection = new SqlConnection(_connectionString);
         var emailAddress = CreateEmailAddress();
-        await SeedUserAsync(connection, emailAddress, UserRole.VerifiedUser, isVerified: true);
+        var userId = await SeedUserAsync(connection, emailAddress, UserRole.VerifiedUser, isVerified: true);
 
         using var unknownAccount = await LoginAsync(CreateEmailAddress(), Password);
         using var wrongPassword = await LoginAsync(emailAddress, WrongPassword);
@@ -181,7 +271,7 @@ public sealed class AuthIntegrationTests
         var genericResponse = await ReadBadRequestAsync(unknownAccount);
         var wrongPasswordResponse = await ReadBadRequestAsync(wrongPassword);
         Assert.IsTrue(JsonNode.DeepEquals(genericResponse, wrongPasswordResponse));
-        Assert.IsNull((await ReadUserAsync(connection, emailAddress)).LastSuccessfulLoginAt);
+        Assert.AreEqual(0, await CountSessionsAsync(connection, userId));
     }
 
 
@@ -190,7 +280,7 @@ public sealed class AuthIntegrationTests
     {
         await using var connection = new SqlConnection(_connectionString);
         var emailAddress = CreateEmailAddress();
-        await SeedUserAsync(connection, emailAddress, UserRole.BannedUser, isVerified: true);
+        var userId = await SeedUserAsync(connection, emailAddress, UserRole.BannedUser, isVerified: true);
 
         using var wrongPassword = await LoginAsync(emailAddress, WrongPassword);
         await ReadBadRequestAsync(wrongPassword);
@@ -199,7 +289,7 @@ public sealed class AuthIntegrationTests
         Assert.AreEqual(HttpStatusCode.Unauthorized, correctPassword.StatusCode);
         Assert.IsFalse((await correctPassword.Content.ReadAsStringAsync())
             .Contains("accessToken", StringComparison.OrdinalIgnoreCase));
-        Assert.IsNull((await ReadUserAsync(connection, emailAddress)).LastSuccessfulLoginAt);
+        Assert.AreEqual(0, await CountSessionsAsync(connection, userId));
     }
 
 
@@ -253,7 +343,6 @@ public sealed class AuthIntegrationTests
         Assert.AreEqual(issuedCode.Code, reusedCode.Code);
         Assert.AreEqual(issuedCode.ExpiresAt, reusedCode.ExpiresAt);
         Assert.HasCount(1, _factory!.EmailSender.GetAttempts(emailAddress));
-        Assert.IsNotNull((await ReadUserAsync(connection, emailAddress)).LastSuccessfulLoginAt);
 
         await connection.ExecuteAsync("""
             UPDATE [dbo].[VerificationCode]
@@ -337,7 +426,8 @@ public sealed class AuthIntegrationTests
         Assert.IsTrue(await CodeExistsAsync(connection, codeId));
         var user = await ReadUserAsync(connection, emailAddress);
         Assert.AreEqual(UserRole.UnverifiedUser, user.Role);
-        Assert.IsNull(user.VerifiedAt);
+        Assert.IsFalse((await SecurityActionTestData.ReadAsync(connection, userId))
+            .Any(action => action.Type == SecurityActionType.EmailVerification));
     }
 
 
@@ -365,6 +455,8 @@ public sealed class AuthIntegrationTests
             new[] { HttpStatusCode.OK, HttpStatusCode.BadRequest },
             new[] { first.StatusCode, second.StatusCode });
         Assert.IsFalse(await CodeExistsAsync(connection, code.Id));
+        Assert.AreEqual(1, (await SecurityActionTestData.ReadAsync(connection, user.Id))
+            .Count(action => action.Type == SecurityActionType.EmailVerification));
         Assert.HasCount(2, _factory.EmailSender.GetAttempts(emailAddress));
     }
 
@@ -404,27 +496,33 @@ public sealed class AuthIntegrationTests
 
 
     [TestMethod]
-    [DataRow(UserRole.BannedUser, true)]
-    [DataRow(UserRole.VerifiedUser, false)]
-    public async Task SqlLoginUpdateRechecksAccountEligibility(UserRole role, bool keepVerification)
+    [DataRow(UserRole.BannedUser, true, 0)]
+    [DataRow(UserRole.VerifiedUser, false, 0)]
+    [DataRow(UserRole.VerifiedUser, true, 1)]
+    public async Task SqlLoginLockRechecksAccountEligibility(UserRole role, bool keepVerification, int credentialVersion)
     {
         await using var connection = new SqlConnection(_connectionString);
         var emailAddress = CreateEmailAddress();
         var userId = await SeedUserAsync(connection, emailAddress, UserRole.VerifiedUser, isVerified: true);
         await connection.ExecuteAsync("""
             UPDATE [dbo].[User]
-            SET [Role] = @Role,
-                [VerifiedAt] = CASE WHEN @KeepVerification = 1 THEN [VerifiedAt] ELSE NULL END
+            SET [Role] = @Role, [CredentialVersion] = @CredentialVersion
             WHERE [Id] = @Id;
-            """, new { Id = userId, Role = (byte)role, KeepVerification = keepVerification });
+            IF @KeepVerification = 0
+                DELETE FROM dbo.UserSecurityAction WHERE UserId = @Id AND [Type] = @EmailVerification;
+            """, new
+        {
+            Id = userId, Role = (byte)role, KeepVerification = keepVerification, CredentialVersion = credentialVersion,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
+        });
 
         await using var scope = _factory!.Services.CreateAsyncScope();
         var repository = scope.ServiceProvider.GetRequiredService<IUserRepository>();
-        var confirmedRole = await repository.TryUpdateLastSuccessfulLoginAsync(
-            userId, 0, DateTimeOffset.UtcNow, CancellationToken.None);
+        var unit = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+        var confirmedRole = await unit.ExecuteInTransactionAsync(
+            token => repository.TryLockLoginEligibleUserAsync(userId, 0, token), CancellationToken.None);
 
         Assert.IsNull(confirmedRole);
-        Assert.IsNull((await ReadUserAsync(connection, emailAddress)).LastSuccessfulLoginAt);
     }
 
 
@@ -501,6 +599,8 @@ public sealed class AuthIntegrationTests
             using var verification = await VerifyEmailAsync(token, submittedCode);
             Assert.AreEqual(HttpStatusCode.InternalServerError, verification.StatusCode);
             Assert.AreEqual(UserRole.UnverifiedUser, (await ReadUserAsync(connection, emailAddress)).Role);
+            Assert.IsFalse((await SecurityActionTestData.ReadAsync(connection, user.Id))
+                .Any(action => action.Type == SecurityActionType.EmailVerification));
             Assert.IsTrue(await CodeExistsAsync(connection, code.Id));
             Assert.HasCount(1, _factory.EmailSender.GetAttempts(emailAddress));
         }
@@ -540,21 +640,30 @@ public sealed class AuthIntegrationTests
     }
 
 
-    private static Task<HttpResponseMessage> RegisterAsync(string emailAddress, string language)
+    private static string CreateUsername()
+    {
+        return "Player" + Guid.NewGuid().ToString("N")[..20];
+    }
+
+
+    private static Task<HttpResponseMessage> RegisterAsync(
+        string emailAddress, string language, string? username = null, string? publicUsername = null)
     {
         return _client.PostAsJsonAsync($"{AuthRoute}/Register", new RegistrationRequest
         {
             EmailAddress = emailAddress,
+            Username = username ?? CreateUsername(),
+            PublicUsername = publicUsername,
             PasswordSHA512 = Password,
             Language = language
         });
     }
 
 
-    private static async Task<HttpResponseMessage> RegisterAfterAsync(Task start, string emailAddress)
+    private static async Task<HttpResponseMessage> RegisterAfterAsync(Task start, string emailAddress, string username)
     {
         await start;
-        return await RegisterAsync(emailAddress, "HU");
+        return await RegisterAsync(emailAddress, "HU", username);
     }
 
 
@@ -679,6 +788,16 @@ public sealed class AuthIntegrationTests
     }
 
 
+    private static Task<int> CountSessionsAsync(SqlConnection connection, Guid userId)
+    {
+        return connection.QuerySingleAsync<int>("""
+            SELECT COUNT(*) FROM [dbo].[DeviceSession] AS s
+            INNER JOIN [dbo].[Device] AS d ON d.[Id] = s.[DeviceId]
+            WHERE d.[UserId] = @UserId;
+            """, new { UserId = userId });
+    }
+
+
     private static Task<User> ReadUserAsync(SqlConnection connection, string emailAddress)
     {
         return connection.QuerySingleAsync<User>(
@@ -724,20 +843,19 @@ public sealed class AuthIntegrationTests
         var id = Guid.NewGuid();
         var now = DateTimeOffset.UtcNow;
         await connection.ExecuteAsync("""
-            INSERT INTO [dbo].[User] ([Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt],
-                [LastSuccessfulLoginAt], [VerifiedAt], [Language])
-            VALUES (@Id, @Email, @Hash, @Salt, @Role, @Now, NULL, @VerifiedAt, @Language);
+            INSERT INTO [dbo].[User] ([Id], [Email], [Username], [PasswordHash], [PasswordSalt], [Role], [Language])
+            VALUES (@Id, @Email, @Username, @Hash, @Salt, @Role, @Language);
             """, new
         {
             Id = id,
             Email = emailAddress,
+            Username = id.ToString("N"),
             Hash = hash,
             Salt = salt,
             Role = (byte)role,
-            Now = now,
-            VerifiedAt = isVerified ? now : (DateTimeOffset?)null,
             Language = (byte)Language.HU
         });
+        await SecurityActionTestData.SeedRegistrationAsync(connection, id, now, isVerified);
 
         return id;
     }

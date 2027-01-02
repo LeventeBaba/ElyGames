@@ -10,7 +10,7 @@ namespace ElyGames.Backend.Repositories;
 
 public sealed class UserRepository : IUserRepository
 {
-    private static readonly int[] PasswordResetRoles =
+    private static readonly int[] VerifiedRoles =
         [(int)UserRole.VerifiedUser, (int)UserRole.Admin, (int)UserRole.SuperAdmin];
 
     private readonly IUnitOfWork _uow;
@@ -24,44 +24,62 @@ public sealed class UserRepository : IUserRepository
 
 
 
-    public async Task<bool> TryInsertAsync(User user, CancellationToken cancellationToken)
+    public async Task<UserInsertStatus> TryInsertAsync(User user, CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(user.Role) || !Enum.IsDefined(user.Language))
         {
             throw new InvalidOperationException("The user has an unsupported role or language.");
         }
 
-        // Lock the email key range until the conditional insert completes.
+        // Acquire uniqueness locks in username-then-email order for every registration.
         const string sql = """
+            IF EXISTS (
+                SELECT 1 FROM [dbo].[User] WITH (UPDLOCK, HOLDLOCK, INDEX([UQ_User_Username]))
+                WHERE [Username] = @Username
+            )
+            BEGIN
+                SELECT @DuplicateUsername;
+                RETURN;
+            END;
+
+            IF EXISTS (
+                SELECT 1 FROM [dbo].[User] WITH (UPDLOCK, HOLDLOCK, INDEX([UQ_User_Email]))
+                WHERE [Email] = @Email
+            )
+            BEGIN
+                SELECT @DuplicateEmail;
+                RETURN;
+            END;
+
             INSERT INTO [dbo].[User]
             (
-                [Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt],
-                [LastSuccessfulLoginAt], [VerifiedAt], [Language]
+                [Id], [Email], [Username], [PublicUsername], [PasswordHash], [PasswordSalt],
+                [Role], [Language]
             )
-            SELECT
-                @Id, @Email, @PasswordHash, @PasswordSalt, @Role, @RegisteredAt,
-                @LastSuccessfulLoginAt, @VerifiedAt, @Language
-            WHERE NOT EXISTS
+            VALUES
             (
-                SELECT 1
-                FROM [dbo].[User] WITH (UPDLOCK, HOLDLOCK)
-                WHERE [Email] = @Email
+                @Id, @Email, @Username, @PublicUsername, @PasswordHash, @PasswordSalt,
+                @Role, @Language
             );
+            SELECT @Inserted;
             """;
 
+        var transaction = _uow.Transaction ?? throw new InvalidOperationException("User registration requires an active transaction.");
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
-        var rowsAffected = await connection.ExecuteAsync(new CommandDefinition(sql, user, _uow.Transaction,
-            cancellationToken: cancellationToken));
-
-        return rowsAffected == 1;
+        var parameters = new DynamicParameters(user);
+        parameters.Add(nameof(UserInsertStatus.DuplicateUsername), (byte)UserInsertStatus.DuplicateUsername);
+        parameters.Add(nameof(UserInsertStatus.DuplicateEmail), (byte)UserInsertStatus.DuplicateEmail);
+        parameters.Add(nameof(UserInsertStatus.Inserted), (byte)UserInsertStatus.Inserted);
+        return (UserInsertStatus)await connection.QuerySingleAsync<byte>(new CommandDefinition(sql, parameters,
+            transaction, cancellationToken: cancellationToken));
     }
 
 
     public async Task<User?> FindByEmailAsync(string normalizedEmail, CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT [Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt],
-                [LastSuccessfulLoginAt], [VerifiedAt], [Language], [CredentialVersion]
+            SELECT [Id], [Email], [Username], [PublicUsername], [PasswordHash], [PasswordSalt], [Role],
+                [Language], [CredentialVersion]
             FROM [dbo].[User]
             WHERE [Email] = @Email;
             """;
@@ -79,41 +97,53 @@ public sealed class UserRepository : IUserRepository
     }
 
 
-    public async Task<UserRole?> TryUpdateLastSuccessfulLoginAsync(Guid userId, int credentialVersion, DateTimeOffset loggedInAt,
-        CancellationToken cancellationToken)
+    public async Task<UserPrivateInfo?> FindPrivateInfoAsync(Guid userId, CancellationToken cancellationToken)
     {
         const string sql = """
-            DECLARE @UpdatedRoles TABLE ([Role] TINYINT NOT NULL);
+            SELECT [Email] AS [EmailAddress], [Username], [PublicUsername], [Role], [Language]
+            FROM [dbo].[User]
+            WHERE [Id] = @UserId;
+            """;
+        var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
+        return await connection.QuerySingleOrDefaultAsync<UserPrivateInfo>(new CommandDefinition(sql, new { UserId = userId },
+            _uow.Transaction, cancellationToken: cancellationToken));
+    }
 
-            UPDATE [dbo].[User]
-            SET [LastSuccessfulLoginAt] = @LoggedInAt
-            OUTPUT INSERTED.[Role] INTO @UpdatedRoles ([Role])
-            WHERE [Id] = @UserId
-                AND [CredentialVersion] = @CredentialVersion
+
+    public async Task<UserRole?> TryLockLoginEligibleUserAsync(
+        Guid userId, int credentialVersion, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT u.[Role]
+            FROM [dbo].[User] AS u WITH (UPDLOCK, INDEX([PK_User]))
+            OUTER APPLY (
+                SELECT TOP (1) 1 AS [Exists]
+                FROM dbo.UserSecurityAction
+                WHERE UserId = u.[Id] AND [Type] = @EmailVerification
+            ) AS verification
+            WHERE u.[Id] = @UserId
+                AND u.[CredentialVersion] = @CredentialVersion
                 AND (
-                    ([Role] = @UnverifiedUser AND [VerifiedAt] IS NULL)
-                    OR ([Role] IN (@VerifiedUser, @Admin, @SuperAdmin) AND [VerifiedAt] IS NOT NULL)
+                    (u.[Role] = @UnverifiedUser AND verification.[Exists] IS NULL)
+                    OR (u.[Role] IN @EligibleRoles AND verification.[Exists] = 1)
                 );
-
-            SELECT [Role] FROM @UpdatedRoles;
             """;
 
         var parameters = new
         {
             UserId = userId,
-            LoggedInAt = loggedInAt,
             CredentialVersion = credentialVersion,
             UnverifiedUser = (byte)UserRole.UnverifiedUser,
-            VerifiedUser = (byte)UserRole.VerifiedUser,
-            Admin = (byte)UserRole.Admin,
-            SuperAdmin = (byte)UserRole.SuperAdmin
+            EligibleRoles = VerifiedRoles,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
         };
 
+        var transaction = _uow.Transaction ?? throw new InvalidOperationException("Checking login eligibility requires an active transaction.");
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
-        var updatedRole = await connection.QuerySingleOrDefaultAsync<byte?>(new CommandDefinition(sql, parameters,
-            _uow.Transaction, cancellationToken: cancellationToken));
+        var confirmedRole = await connection.QuerySingleOrDefaultAsync<byte?>(new CommandDefinition(sql, parameters,
+            transaction, cancellationToken: cancellationToken));
 
-        return updatedRole is { } role ? (UserRole)role : null;
+        return confirmedRole is { } role ? (UserRole)role : null;
     }
 
 
@@ -122,30 +152,40 @@ public sealed class UserRepository : IUserRepository
         const string sql = """
             SELECT [Email] AS [EmailAddress], [Language], [CredentialVersion]
             FROM [dbo].[User] WITH (UPDLOCK, INDEX([PK_User]))
-            WHERE [Id] = @UserId AND [Role] = @UnverifiedUser AND [VerifiedAt] IS NULL;
-            """;
-
-        var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
-        var parameters = new { UserId = userId, UnverifiedUser = (byte)UserRole.UnverifiedUser };
-        return await connection.QuerySingleOrDefaultAsync<EmailRecipient>(new CommandDefinition(sql, parameters,
-            _uow.Transaction, cancellationToken: cancellationToken));
-    }
-
-
-    public async Task<bool> TryMarkEmailVerifiedAsync(
-        Guid userId, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
-    {
-        const string sql = """
-            UPDATE [dbo].[User]
-            SET [Role] = @VerifiedUser, [VerifiedAt] = @VerifiedAt
-            WHERE [Id] = @UserId AND [Role] = @UnverifiedUser AND [VerifiedAt] IS NULL;
+            WHERE [Id] = @UserId AND [Role] = @UnverifiedUser
+                AND NOT EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = @UserId AND [Type] = @EmailVerification
+                );
             """;
 
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
         var parameters = new
         {
             UserId = userId,
-            VerifiedAt = verifiedAt,
+            UnverifiedUser = (byte)UserRole.UnverifiedUser,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
+        };
+        return await connection.QuerySingleOrDefaultAsync<EmailRecipient>(new CommandDefinition(sql, parameters,
+            _uow.Transaction, cancellationToken: cancellationToken));
+    }
+
+
+    public async Task<bool> TryMarkEmailVerifiedAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE [dbo].[User]
+            SET [Role] = @VerifiedUser
+            WHERE [Id] = @UserId AND [Role] = @UnverifiedUser
+                AND NOT EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = @UserId AND [Type] = @EmailVerification
+                );
+            """;
+
+        var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
+        var parameters = new
+        {
+            UserId = userId,
+            EmailVerification = (byte)SecurityActionType.EmailVerification,
             UnverifiedUser = (byte)UserRole.UnverifiedUser,
             VerifiedUser = (byte)UserRole.VerifiedUser
         };
@@ -161,10 +201,16 @@ public sealed class UserRepository : IUserRepository
         const string sql = """
             SELECT [Email] AS [EmailAddress], [Language], [CredentialVersion]
             FROM [dbo].[User] WITH (UPDLOCK, INDEX([PK_User]))
-            WHERE [Id] = @UserId AND [VerifiedAt] IS NOT NULL AND [Role] IN @EligibleRoles;
+            WHERE [Id] = @UserId AND [Role] IN @EligibleRoles
+                AND EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = @UserId AND [Type] = @EmailVerification
+                );
             """;
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
-        var parameters = new { UserId = userId, EligibleRoles = PasswordResetRoles };
+        var parameters = new
+        {
+            UserId = userId, EligibleRoles = VerifiedRoles, EmailVerification = (byte)SecurityActionType.EmailVerification
+        };
         return await connection.QuerySingleOrDefaultAsync<EmailRecipient>(new CommandDefinition(sql, parameters,
             _uow.Transaction, cancellationToken: cancellationToken));
     }
@@ -180,10 +226,17 @@ public sealed class UserRepository : IUserRepository
             SET [PasswordHash] = @PasswordHash, [PasswordSalt] = @PasswordSalt,
                 [CredentialVersion] = [CredentialVersion] + 1
             OUTPUT @ChangedAt
-            WHERE [Id] = @UserId AND [VerifiedAt] IS NOT NULL AND [Role] IN @EligibleRoles;
+            WHERE [Id] = @UserId AND [Role] IN @EligibleRoles
+                AND EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = @UserId AND [Type] = @EmailVerification
+                );
             """;
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
-        var parameters = new { UserId = userId, PasswordHash = passwordHash, PasswordSalt = passwordSalt, EligibleRoles = PasswordResetRoles };
+        var parameters = new
+        {
+            UserId = userId, PasswordHash = passwordHash, PasswordSalt = passwordSalt, EligibleRoles = VerifiedRoles,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
+        };
         return await connection.QuerySingleOrDefaultAsync<DateTimeOffset?>(new CommandDefinition(sql, parameters,
             _uow.Transaction, cancellationToken: cancellationToken));
     }
@@ -195,20 +248,31 @@ public sealed class UserRepository : IUserRepository
             DECLARE @Now DATETIMEOFFSET(7) = TODATETIMEOFFSET(SYSUTCDATETIME(), '+00:00');
             SELECT TOP (@BatchSize) u.[Id]
             FROM [dbo].[User] AS u
-            WHERE u.[Role] = @UnverifiedUser AND u.[VerifiedAt] IS NULL
-                AND u.[RegisteredAt] <= DATEADD(second, -@RetentionSeconds, @Now)
+            CROSS APPLY (
+                SELECT TOP (1) a.OccurredAtUtc
+                FROM dbo.UserSecurityAction AS a
+                WHERE a.UserId = u.[Id] AND a.[Type] = @Registration
+                ORDER BY a.OccurredAtUtc, a.Id
+            ) AS registration
+            WHERE u.[Role] = @UnverifiedUser
+                AND registration.OccurredAtUtc <= DATEADD(second, -@RetentionSeconds, @Now)
+                AND NOT EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = u.[Id] AND [Type] = @EmailVerification
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM [dbo].[VerificationCode] AS c
                     WHERE c.[UserId] = u.[Id] AND c.[ExpiresAt] > @Now
                 )
-            ORDER BY u.[RegisteredAt], u.[Id];
+            ORDER BY registration.OccurredAtUtc, u.[Id];
             """;
         var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
         var parameters = new
         {
             BatchSize = UserConstants.UnverifiedUserCleanupBatchSize,
             RetentionSeconds = (int)UserConstants.UnverifiedUserRetention.TotalSeconds,
-            UnverifiedUser = (byte)UserRole.UnverifiedUser
+            UnverifiedUser = (byte)UserRole.UnverifiedUser,
+            Registration = (byte)SecurityActionType.Registration,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
         };
 
         var deletedCount = 0;
@@ -235,19 +299,26 @@ public sealed class UserRepository : IUserRepository
     }
 
 
-    private async Task<bool> TryDeleteExpiredUnverifiedUserAsync(
+    private Task<bool> TryDeleteExpiredUnverifiedUserAsync(
         Guid userId, int retentionSeconds, CancellationToken cancellationToken)
     {
         const string sql = """
             -- Take the same user-row lock used by verification and code issuance before reading the code table.
             IF EXISTS (
                 SELECT 1 FROM [dbo].[User] WITH (UPDLOCK, INDEX([PK_User]))
-                WHERE [Id] = @UserId AND [Role] = @UnverifiedUser AND [VerifiedAt] IS NULL
-                    AND [RegisteredAt] <= DATEADD(second, -@RetentionSeconds, SYSUTCDATETIME())
+                WHERE [Id] = @UserId AND [Role] = @UnverifiedUser
             )
             BEGIN
                 DECLARE @Now DATETIMEOFFSET(7) = TODATETIMEOFFSET(SYSUTCDATETIME(), '+00:00');
-                IF NOT EXISTS (
+                IF EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction
+                    WHERE UserId = @UserId AND [Type] = @Registration
+                        AND OccurredAtUtc <= DATEADD(second, -@RetentionSeconds, @Now)
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM dbo.UserSecurityAction WHERE UserId = @UserId AND [Type] = @EmailVerification
+                )
+                AND NOT EXISTS (
                     SELECT 1 FROM [dbo].[VerificationCode] WHERE [UserId] = @UserId AND [ExpiresAt] > @Now
                 )
                 BEGIN
@@ -258,6 +329,7 @@ public sealed class UserRepository : IUserRepository
                     DELETE FROM dbo.Device WHERE UserId = @UserId;
                     DELETE FROM [dbo].[EmailRetryQueueItem] WHERE [UserId] = @UserId;
                     DELETE FROM [dbo].[VerificationCode] WHERE [UserId] = @UserId;
+                    DELETE FROM dbo.UserSecurityAction WHERE UserId = @UserId;
                     DELETE FROM [dbo].[User] WHERE [Id] = @UserId;
                     SELECT CAST(1 AS bit);
                     RETURN;
@@ -266,17 +338,19 @@ public sealed class UserRepository : IUserRepository
 
             SELECT CAST(0 AS bit);
             """;
-        await _uow.BeginTransactionAsync(cancellationToken: cancellationToken);
-        var connection = await _uow.GetOpenConnectionAsync(cancellationToken);
         var parameters = new
         {
             UserId = userId,
             RetentionSeconds = retentionSeconds,
-            UnverifiedUser = (byte)UserRole.UnverifiedUser
+            UnverifiedUser = (byte)UserRole.UnverifiedUser,
+            Registration = (byte)SecurityActionType.Registration,
+            EmailVerification = (byte)SecurityActionType.EmailVerification
         };
-        var deleted = await connection.QuerySingleAsync<bool>(new CommandDefinition(sql, parameters,
-            _uow.Transaction, cancellationToken: cancellationToken));
-        await _uow.CommitAsync(cancellationToken);
-        return deleted;
+        return _uow.ExecuteInTransactionAsync(async token =>
+        {
+            var connection = await _uow.GetOpenConnectionAsync(token);
+            return await connection.QuerySingleAsync<bool>(new CommandDefinition(sql, parameters,
+                _uow.Transaction, cancellationToken: token));
+        }, cancellationToken);
     }
 }

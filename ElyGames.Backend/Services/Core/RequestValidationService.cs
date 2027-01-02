@@ -25,6 +25,8 @@ public sealed class RequestValidationService : IRequestValidationService
     {
         return request is not null
             && _dataValidationService.IsValidEmailAddress(request.EmailAddress)
+            && _dataValidationService.IsValidUsername(request.Username)
+            && (request.PublicUsername is null || _dataValidationService.IsValidUsername(request.PublicUsername))
             && _dataValidationService.IsValidPasswordSha512(request.PasswordSHA512)
             && _dataValidationService.IsValidLanguage(request.Language);
     }

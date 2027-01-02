@@ -25,6 +25,13 @@ public sealed class DataValidationService : IDataValidationService
     }
 
 
+    public bool IsValidUsername(string? username)
+    {
+        return username is { Length: >= DataLengthConstants.UsernameMinLength and <= DataLengthConstants.UsernameMaxLength }
+            && username.All(char.IsAsciiLetterOrDigit);
+    }
+
+
     public bool IsValidPasswordSha512(byte[]? passwordSha512)
     {
         return passwordSha512?.Length == DataLengthConstants.PasswordSha512LengthBytes;

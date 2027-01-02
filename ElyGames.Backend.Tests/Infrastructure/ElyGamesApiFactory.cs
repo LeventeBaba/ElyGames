@@ -81,6 +81,7 @@ internal sealed class ElyGamesApiFactory : WebApplicationFactory<AuthController>
                 && (service.ImplementationType == typeof(VerificationCodeCleanUpHostedService)
                     || service.ImplementationType == typeof(UnverifiedUserCleanUpHostedService)
                     || service.ImplementationType == typeof(DeviceSessionCleanUpHostedService)
+                    || service.ImplementationType == typeof(UserSecurityActionCleanUpHostedService)
                     || (!_enableEmailRetryWorker && service.ImplementationType == typeof(EmailRetryHostedService)))).ToArray();
             foreach (var worker in workers)
             {

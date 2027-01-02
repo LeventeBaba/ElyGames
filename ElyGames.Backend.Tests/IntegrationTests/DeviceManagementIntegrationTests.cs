@@ -141,6 +141,11 @@ public sealed class DeviceManagementIntegrationTests
                 + (SELECT COUNT(*) FROM dbo.DeviceSessionRefreshToken WHERE DeviceSessionId = @SessionId);
             """, new { other.DeviceId, SessionId = SessionId(target) });
         Assert.AreEqual(0, remaining);
+        var userId = await connection.QuerySingleAsync<Guid>(
+            "SELECT UserId FROM dbo.Device WHERE Id = @Id;", new { Id = current.DeviceId });
+        var removed = (await SecurityActionTestData.ReadAsync(connection, userId))
+            .Single(action => action.Type == SecurityActionType.DeviceRemoval);
+        Assert.AreEqual(other.DeviceId, removed.DeviceId);
     }
 
 
@@ -230,6 +235,7 @@ public sealed class DeviceManagementIntegrationTests
         return new RegistrationRequest
         {
             EmailAddress = $"device-{Guid.NewGuid():N}@example.com",
+            Username = Guid.NewGuid().ToString("N"),
             PasswordSHA512 = RandomNumberGenerator.GetBytes(64),
             Language = "EN_US"
         };

@@ -18,16 +18,17 @@ internal static class SessionTestTokens
         var repository = provider.GetRequiredService<IDeviceSessionRepository>();
         var sessions = provider.GetRequiredService<IDeviceSessionService>();
         var now = provider.GetRequiredService<TimeProvider>().GetUtcNow();
-        await unit.BeginTransactionAsync();
-        if (!await repository.LockAccountAsync(userId, CancellationToken.None))
+        return await unit.ExecuteInTransactionAsync(async token =>
         {
-            throw new InvalidOperationException("The fixture must insert the account before opening a session.");
-        }
+            if (!await repository.LockAccountAsync(userId, token))
+            {
+                throw new InvalidOperationException("The fixture must insert the account before opening a session.");
+            }
 
-        var proof = new DeviceProof(thumbprint ?? RandomNumberGenerator.GetBytes(32),
-            RandomNumberGenerator.GetBytes(32), now.AddMinutes(1));
-        var issued = await sessions.OpenAsync(new SessionAccount(userId, 0, role), proof, CancellationToken.None);
-        await unit.CommitAsync();
-        return issued.Response.AccessToken;
+            var proof = new DeviceProof(thumbprint ?? RandomNumberGenerator.GetBytes(32),
+                RandomNumberGenerator.GetBytes(32), now.AddMinutes(1));
+            var issued = await sessions.OpenAsync(new SessionAccount(userId, 0, role), proof, token);
+            return issued.Response.AccessToken;
+        }, CancellationToken.None);
     }
 }

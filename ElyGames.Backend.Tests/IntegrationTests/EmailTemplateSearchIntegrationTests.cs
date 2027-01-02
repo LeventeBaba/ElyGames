@@ -42,10 +42,10 @@ public sealed class EmailTemplateSearchIntegrationTests
         {
             var userId = Guid.NewGuid();
             await connection.ExecuteAsync("""
-                INSERT INTO [dbo].[User] ([Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt],
-                    [VerifiedAt], [Language])
-                VALUES (@Id, @Email, 0x00, 0x00, @Role, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET(), @Language);
-                """, new { Id = userId, Email = $"{userId:N}@example.com", Role = (byte)role, Language = (byte)Language.EN_US });
+                INSERT INTO [dbo].[User] ([Id], [Email], [Username], [PasswordHash], [PasswordSalt], [Role], [Language])
+                VALUES (@Id, @Email, @Username, 0x00, 0x00, @Role, @Language);
+                """, new { Id = userId, Email = $"{userId:N}@example.com", Username = userId.ToString("N"), Role = (byte)role, Language = (byte)Language.EN_US });
+            await SecurityActionTestData.SeedRegistrationAsync(connection, userId, DateTimeOffset.UtcNow, isVerified: true);
             Tokens.Add(role, await SessionTestTokens.IssueAsync(_factory.Services, userId, role));
         }
 

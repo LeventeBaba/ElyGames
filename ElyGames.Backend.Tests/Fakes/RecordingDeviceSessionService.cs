@@ -42,7 +42,7 @@ internal sealed class RecordingDeviceSessionService : IDeviceSessionService
     {
         SessionRequests.Add(account);
         return Task.FromResult(new IssuedAuthSession(new AuthResponse("unit-test-token", DateTimeOffset.UnixEpoch),
-            "unit-test-refresh", DateTimeOffset.UnixEpoch));
+            "unit-test-refresh", DateTimeOffset.UnixEpoch, Guid.NewGuid()));
     }
 
 

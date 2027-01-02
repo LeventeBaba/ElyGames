@@ -209,8 +209,13 @@ public sealed class DeviceSessionIntegrationTests
 
     private static object NewRegistration()
     {
-        return new { EmailAddress = $"session-{Guid.NewGuid():N}@example.com", PasswordSHA512 = RandomNumberGenerator.GetBytes(64),
-            Language = "EN_US" };
+        return new
+        {
+            EmailAddress = $"session-{Guid.NewGuid():N}@example.com",
+            Username = Guid.NewGuid().ToString("N"),
+            PasswordSHA512 = RandomNumberGenerator.GetBytes(64),
+            Language = "EN_US"
+        };
     }
 
 

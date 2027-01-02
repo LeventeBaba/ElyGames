@@ -71,7 +71,8 @@ public sealed class UnverifiedUserCleanupIntegrationTests
         CollectionAssert.AreEquivalent(new[] { activeId, recentId, verifiedId, bannedId }, remaining);
         Assert.AreEqual(0, await connection.QuerySingleAsync<int>("""
             SELECT (SELECT COUNT(*) FROM [dbo].[VerificationCode] WHERE [UserId] = @UserId) +
-                   (SELECT COUNT(*) FROM [dbo].[EmailRetryQueueItem] WHERE [UserId] = @UserId);
+                   (SELECT COUNT(*) FROM [dbo].[EmailRetryQueueItem] WHERE [UserId] = @UserId) +
+                   (SELECT COUNT(*) FROM dbo.UserSecurityAction WHERE UserId = @UserId);
             """, new { UserId = expiredId }));
     }
 
@@ -137,16 +138,16 @@ public sealed class UnverifiedUserCleanupIntegrationTests
     {
         var userId = Guid.NewGuid();
         await connection.ExecuteAsync("""
-            INSERT INTO [dbo].[User] ([Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt], [VerifiedAt], [Language])
-            VALUES (@Id, @Email, 0x01, 0x02, @Role, @RegisteredAt, @VerifiedAt, 0);
+            INSERT INTO [dbo].[User] ([Id], [Email], [Username], [PasswordHash], [PasswordSalt], [Role], [Language])
+            VALUES (@Id, @Email, @Username, 0x01, 0x02, @Role, 0);
             """, new
         {
             Id = userId,
             Email = $"cleanup-{userId:N}@example.com",
-            Role = (byte)role,
-            RegisteredAt = registeredAt,
-            VerifiedAt = role == UserRole.VerifiedUser ? registeredAt : (DateTimeOffset?)null
+            Username = userId.ToString("N"),
+            Role = (byte)role
         });
+        await SecurityActionTestData.SeedRegistrationAsync(connection, userId, registeredAt, isVerified: role == UserRole.VerifiedUser);
         return userId;
     }
 

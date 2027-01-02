@@ -61,7 +61,8 @@ public sealed class DbSchemaInstaller : IDbSchemaInstaller
                 (N'dbo.Device', N'07_CreateDeviceTable.sql', 1),
                 (N'dbo.DeviceSession', N'08_CreateDeviceSessionTable.sql', 1),
                 (N'dbo.DeviceSessionRefreshToken', N'09_CreateDeviceSessionRefreshTokenTable.sql', 1),
-                (N'dbo.DeviceProofReplay', N'10_CreateDeviceProofReplayTable.sql', 1)
+                (N'dbo.DeviceProofReplay', N'10_CreateDeviceProofReplayTable.sql', 1),
+                (N'dbo.UserSecurityAction', N'11_CreateUserSecurityActionTable.sql', 1)
             ) AS [required] ([TableName], [ScriptFileName], [IntroducedInVersion])
             LEFT JOIN sys.objects AS [existing]
                 ON [existing].[object_id] = OBJECT_ID([required].[TableName])

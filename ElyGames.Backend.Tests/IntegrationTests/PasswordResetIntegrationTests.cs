@@ -149,6 +149,10 @@ public sealed class PasswordResetIntegrationTests
         var emails = _factory!.EmailSender.GetAttempts(email);
         Assert.HasCount(2, emails);
         Assert.AreEqual("Your ElyGames password was reset", emails[1].Subject);
+        var resetAction = (await SecurityActionTestData.ReadAsync(connection, codeRow.UserId))
+            .Single(action => action.Type == SecurityActionType.PasswordReset);
+        Assert.IsNull(resetAction.DeviceId);
+        Assert.IsGreaterThanOrEqualTo(issuedAfter, resetAction.OccurredAtUtc);
         StringAssert.Contains(emails[1].HtmlBody, "UTC");
         Assert.IsTrue(Regex.IsMatch(emails[1].HtmlBody, @"\d{1,2}:\d{2}:\d{2}"));
         Assert.IsFalse(emails[1].HtmlBody.Contains(code, StringComparison.Ordinal));
@@ -243,10 +247,13 @@ public sealed class PasswordResetIntegrationTests
         var email = CreateEmailAddress();
         var hasher = _factory!.Services.GetRequiredService<IPasswordHasherService>();
         var (hash, salt) = hasher.HashPassword(OldPassword, CancellationToken.None);
+        var id = Guid.NewGuid();
         await connection.ExecuteAsync("""
-            INSERT INTO [dbo].[User] ([Id], [Email], [PasswordHash], [PasswordSalt], [Role], [RegisteredAt], [VerifiedAt], [Language])
-            VALUES (NEWID(), @Email, @Hash, @Salt, @Role, SYSUTCDATETIME(), SYSUTCDATETIME(), @Language);
-            """, new { Email = email, Hash = hash, Salt = salt, Role = (byte)UserRole.VerifiedUser, Language = (byte)language });
+            INSERT INTO [dbo].[User] ([Id], [Email], [Username], [PasswordHash], [PasswordSalt], [Role], [Language])
+            VALUES (@Id, @Email, @Username, @Hash, @Salt, @Role, @Language);
+            """, new { Id = id, Email = email, Username = id.ToString("N"), Hash = hash, Salt = salt,
+                Role = (byte)UserRole.VerifiedUser, Language = (byte)language });
+        await SecurityActionTestData.SeedRegistrationAsync(connection, id, DateTimeOffset.UtcNow, isVerified: true);
         return email;
     }
 

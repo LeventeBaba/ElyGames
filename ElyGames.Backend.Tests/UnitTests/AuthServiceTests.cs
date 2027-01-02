@@ -5,7 +5,6 @@ using ElyGames.Backend.Models;
 using ElyGames.Backend.Requests.Auth;
 using ElyGames.Backend.Services.Core;
 using ElyGames.Backend.Tests.Fakes;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -25,12 +24,10 @@ public sealed class AuthServiceTests
     {
         Id = Guid.NewGuid(),
         Email = "person@example.com",
+        Username = "Player42",
         PasswordHash = [1],
         PasswordSalt = [2],
         Role = UserRole.VerifiedUser,
-        RegisteredAt = DateTimeOffset.UnixEpoch,
-        LastSuccessfulLoginAt = null,
-        VerifiedAt = DateTimeOffset.UnixEpoch,
         Language = Language.HU
     };
 
@@ -149,6 +146,6 @@ public sealed class AuthServiceTests
     {
         var urlService = new FrontendUrlService(Options.Create(new FrontendOptions()));
         return new AuthService(uow, users, passwords, sessions, codes, new FakeEmailTemplateService(),
-            new EmailBuilderService(urlService), new RecordingEmailService(), NullLogger<AuthService>.Instance);
+            new EmailBuilderService(urlService), new RecordingEmailService(), new FakeUserSecurityActionService());
     }
 }
